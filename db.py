@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import BigInteger, ForeignKey, String, Text, Boolean, Integer, DateTime, text
+from sqlalchemy import select, BigInteger, ForeignKey, String, Text, Boolean, Integer, DateTime, text
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from urllib.parse import urlsplit, urlunsplit
@@ -80,6 +80,21 @@ class Order(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
+class Tournament(Base):
+    __tablename__ = "tournaments"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(120))
+    description: Mapped[str | None] = mapped_column(Text)
+    starts: Mapped[str | None] = mapped_column(String(80))
+    slots: Mapped[int] = mapped_column(Integer, default=32)
+    status: Mapped[str] = mapped_column(String(10), default="open")   # open | closed
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class TEntry(Base):
+    __tablename__ = "tournament_entries"
+    tournament_id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+
 class Audit(Base):
     __tablename__ = "audit_logs"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -111,3 +126,7 @@ async def init_db():
         for k, l in FEATURES:
             if not await s.get(Feature, k):
                 s.add(Feature(key=k, label=l, enabled=k not in ("tournaments","arena_1v1")))
+        if not (await s.scalars(select(Category).limit(1))).first():
+            s.add_all([Category(name="Gaming Gear"), Category(name="Gaming Services")])
+        if not await s.get(Setting, "terms"):
+            s.add(Setting(key="terms", value="1. Orders are confirmed only after our team verifies your payment in our bank account.\n2. GAMEHUB does not buy, sell or transfer game accounts.\n3. Digital items are delivered here in the bot after confirmation.\n4. Contact Support for any problem with an order."))

@@ -6,7 +6,7 @@ from db import UserPermission, User, Audit
 # The owner can grant these one by one.
 GRANTABLE = ["products.view","products.create","products.edit","products.publish","products.archive",
   "categories.manage","orders.view","orders.manage","payments.review","payments.confirm",
-  "customers.reply","support.reply","announcements.send","analytics.view","audit.view"]
+  "tournaments.manage","customers.reply","support.reply","announcements.send","analytics.view","audit.view"]
 # Owner only. Never grantable, never stored.
 OWNER_ONLY = ["moderators.manage","permissions.manage","features.toggle","settings.edit","bank.edit"]
 
