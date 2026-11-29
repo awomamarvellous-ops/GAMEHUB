@@ -1,0 +1,113 @@
+from datetime import datetime, timezone
+from sqlalchemy import BigInteger, ForeignKey, String, Text, Boolean, Integer, DateTime, text
+from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from urllib.parse import urlsplit, urlunsplit
+from .config import settings
+
+def now(): return datetime.now(timezone.utc)
+
+class Base(DeclarativeBase): pass
+
+class User(Base):
+    __tablename__ = "users"
+    tg_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    name: Mapped[str | None] = mapped_column(String(200))
+    username: Mapped[str | None] = mapped_column(String(100))
+    role: Mapped[str] = mapped_column(String(12), default="customer")   # customer | moderator
+    status: Mapped[str] = mapped_column(String(12), default="active")   # active | suspended | blocked
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class UserPermission(Base):
+    __tablename__ = "user_permissions"
+    tg_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.tg_id"), primary_key=True)
+    perm: Mapped[str] = mapped_column(String(50), primary_key=True)
+
+class Category(Base):
+    __tablename__ = "categories"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(80))
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+class Feature(Base):
+    __tablename__ = "features"
+    key: Mapped[str] = mapped_column(String(30), primary_key=True)
+    label: Mapped[str] = mapped_column(String(60))
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+
+class Setting(Base):
+    __tablename__ = "settings"
+    key: Mapped[str] = mapped_column(String(40), primary_key=True)
+    value: Mapped[str] = mapped_column(Text)
+
+class Product(Base):
+    __tablename__ = "products"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    category_id: Mapped[int] = mapped_column(ForeignKey("categories.id"))
+    name: Mapped[str] = mapped_column(String(120))
+    tier: Mapped[str | None] = mapped_column(String(30))
+    price: Mapped[int] = mapped_column(Integer)                  # NGN, or Stars when method = stars
+    method: Mapped[str] = mapped_column(String(8))               # bank | stars
+    description: Mapped[str | None] = mapped_column(Text)
+    photo_id: Mapped[str | None] = mapped_column(String(300))    # Telegram file_id
+    video_id: Mapped[str | None] = mapped_column(String(300))
+    delivery_kind: Mapped[str | None] = mapped_column(String(10))  # text | photo | document
+    delivery_content: Mapped[str | None] = mapped_column(Text)     # text or file_id
+    status: Mapped[str] = mapped_column(String(16), default="draft")
+    featured: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_by: Mapped[int | None] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class Fav(Base):
+    __tablename__ = "favs"
+    user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    product_id: Mapped[int] = mapped_column(primary_key=True)
+
+class Order(Base):
+    __tablename__ = "orders"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    ref: Mapped[str | None] = mapped_column(String(20), unique=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.tg_id"))
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id"))
+    product_name: Mapped[str] = mapped_column(String(120))      # snapshot
+    amount: Mapped[int] = mapped_column(Integer)                 # locked at creation
+    currency: Mapped[str] = mapped_column(String(4))             # NGN | XTR
+    status: Mapped[str] = mapped_column(String(24), default="AWAITING_PAYMENT")
+    pay_ref: Mapped[str | None] = mapped_column(String(80), unique=True)  # duplicate protection
+    receipt_id: Mapped[str | None] = mapped_column(String(300))
+    reviewed_by: Mapped[int | None] = mapped_column(BigInteger)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class Audit(Base):
+    __tablename__ = "audit_logs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    actor: Mapped[int] = mapped_column(BigInteger)
+    action: Mapped[str] = mapped_column(String(60))
+    target: Mapped[str | None] = mapped_column(String(80))
+    detail: Mapped[str | None] = mapped_column(Text)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+_u = urlsplit(settings.database_url)
+_ssl = "sslmode=require" in _u.query or any(h in _u.netloc for h in ("neon.tech", "supabase", "aivencloud"))
+engine = create_async_engine(urlunsplit(_u._replace(query="")), pool_pre_ping=True, pool_size=5,
+    connect_args={"ssl": True, "statement_cache_size": 0} if _ssl else {})   # works with Neon/Supabase free databases
+Session = async_sessionmaker(engine, expire_on_commit=False)
+
+FEATURES = [("favourites","Favourites"),("featured","Featured products"),("new_arrivals","New arrivals"),
+            ("support","Customer support"),("tournaments","Tournaments"),("arena_1v1","1v1 challenges")]
+
+async def init_db():
+    async with engine.begin() as c:
+        await c.run_sync(Base.metadata.create_all)
+        # audit log is append-only at database level
+        await c.execute(text("""CREATE OR REPLACE FUNCTION audit_block() RETURNS trigger AS $$
+          BEGIN RAISE EXCEPTION 'audit_logs is append-only'; END; $$ LANGUAGE plpgsql"""))
+        await c.execute(text("DROP TRIGGER IF EXISTS audit_ro ON audit_logs"))
+        await c.execute(text("""CREATE TRIGGER audit_ro BEFORE UPDATE OR DELETE ON audit_logs
+          FOR EACH ROW EXECUTE FUNCTION audit_block()"""))
+    async with Session() as s, s.begin():
+        for k, l in FEATURES:
+            if not await s.get(Feature, k):
+                s.add(Feature(key=k, label=l, enabled=k not in ("tournaments","arena_1v1")))

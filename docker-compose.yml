@@ -1,0 +1,16 @@
+services:
+  app:
+    build: .
+    env_file: .env
+    ports: ["8000:8000"]
+    depends_on: [db, redis]
+    restart: always
+  db:
+    image: postgres:16
+    environment: {POSTGRES_USER: gamehub, POSTGRES_DB: gamehub, POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    restart: always
+  redis:
+    image: redis:7
+    restart: always
+volumes: {pgdata: {}}

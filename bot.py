@@ -1,0 +1,499 @@
+import html, time
+from aiogram import Bot, Dispatcher, Router, F, BaseMiddleware
+from aiogram.client.default import DefaultBotProperties
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import CommandStart, Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.fsm.storage.redis import RedisStorage
+import logging
+from aiogram.types import (ErrorEvent, CallbackQuery, Message, InlineKeyboardButton as B, InlineKeyboardMarkup as M,
+                           LabeledPrice, PreCheckoutQuery)
+from sqlalchemy import select, delete
+from sqlalchemy.exc import IntegrityError
+from .config import settings
+from .db import *
+from .perms import *
+from .services import move, deliver, safe_send
+
+bot = Bot(settings.bot_token, default=DefaultBotProperties(parse_mode="HTML"))
+dp = Dispatcher(storage=RedisStorage.from_url(settings.redis_url) if settings.redis_url else MemoryStorage())
+r = Router(); dp.include_router(r)
+esc = html.escape
+kb = lambda rows: M(inline_keyboard=[[B(text=t, callback_data=d) for t, d in row] for row in rows])
+money = lambda n, c: f"₦{n:,}" if c == "NGN" else f"{n} ★"
+HOME = [[("🛍 Marketplace","mk"),("⭐ Featured","feat")],[("🆕 New arrivals","new"),("📦 My orders","my")],
+        [("❤️ Favourites","favs"),("💬 Support","sup")],[("📜 Terms","terms")]]
+
+class Throttle(BaseMiddleware):          # rate limit + block check
+    last: dict = {}
+    async def __call__(self, h, ev, data):
+        u = data.get("event_from_user")
+        if u:
+            t = time.monotonic()
+            if t - self.last.get(u.id, 0) < 0.4: return
+            self.last[u.id] = t
+            async with Session() as s, s.begin():
+                row = await s.get(User, u.id)
+                if row is None:
+                    s.add(User(tg_id=u.id, name=u.full_name, username=u.username))
+                    await audit(s, u.id, "user.new", u.id)
+                    await safe_send(bot, settings.owner_id, text=f"New customer: {esc(u.full_name)} (<code>{u.id}</code>)")
+                elif row.status == "blocked": return
+                mt = await s.get(Setting, "maintenance")
+                if mt and mt.value == "1" and not is_owner(u.id) and (row is None or row.role != "moderator"):
+                    if isinstance(ev, CallbackQuery): await ev.answer("GAMEHUB is under maintenance. Back soon.", show_alert=True)
+                    else: await ev.answer("GAMEHUB is under maintenance. Back soon.")
+                    return
+        return await h(ev, data)
+r.message.middleware(Throttle()); r.callback_query.middleware(Throttle())
+
+async def show(ev, text, markup=None):
+    m = ev.message if isinstance(ev, CallbackQuery) else ev
+    try:
+        if isinstance(ev, CallbackQuery): await m.edit_text(text, reply_markup=markup)
+        else: await m.answer(text, reply_markup=markup)
+    except TelegramBadRequest: await m.answer(text, reply_markup=markup)
+    if isinstance(ev, CallbackQuery): await ev.answer()
+
+async def feature_on(s, k): f = await s.get(Feature, k); return bool(f and f.enabled)
+
+# ---------------- customer ----------------
+@r.message(CommandStart())
+async def start(m: Message, state: FSMContext):
+    await state.clear()
+    await m.answer("<b>Welcome to GAMEHUB</b>\nGaming gear, services and tournaments. Every payment is checked by a person before delivery.\n\nWe never sell or transfer game accounts.", reply_markup=kb(HOME))
+@r.callback_query(F.data == "home")
+async def home(c: CallbackQuery, state: FSMContext): await state.clear(); await show(c, "<b>GAMEHUB</b>", kb(HOME))
+@r.callback_query(F.data == "terms")
+async def terms(c: CallbackQuery):
+    async with Session() as s: t = await s.get(Setting, "terms")
+    await show(c, t.value if t else "Terms are not set yet.", kb([[("⬅️ Back","home")]]))
+@r.callback_query(F.data == "mk")
+async def mk(c: CallbackQuery):
+    async with Session() as s: cats = (await s.scalars(select(Category).where(Category.active))).all()
+    await show(c, "Choose a category", kb([[(x.name, f"c:{x.id}")] for x in cats] + [[("⬅️ Back","home")]]))
+
+async def plist(c, title, q):
+    async with Session() as s: ps = (await s.scalars(q.where(Product.status == "published").limit(30))).all()
+    rows = [[(f"{p.name} · {money(p.price,'NGN' if p.method=='bank' else 'XTR')}", f"p:{p.id}")] for p in ps]
+    await show(c, title if ps else "Nothing here yet.", kb(rows + [[("⬅️ Back","home")]]))
+@r.callback_query(F.data.startswith("c:"))
+async def cat(c: CallbackQuery): await plist(c, "Products", select(Product).where(Product.category_id == int(c.data[2:])))
+@r.callback_query(F.data == "feat")
+async def feat(c: CallbackQuery): await plist(c, "Featured", select(Product).where(Product.featured))
+@r.callback_query(F.data == "new")
+async def new(c: CallbackQuery): await plist(c, "New arrivals", select(Product).order_by(Product.id.desc()))
+@r.callback_query(F.data == "favs")
+async def favs(c: CallbackQuery):
+    await plist(c, "Your favourites", select(Product).where(Product.id.in_(select(Fav.product_id).where(Fav.user_id == c.from_user.id))))
+
+@r.callback_query(F.data.startswith("p:"))
+async def product(c: CallbackQuery):
+    async with Session() as s:
+        p = await s.get(Product, int(c.data[2:]))
+        if not p or p.status != "published": return await c.answer("Not available", show_alert=True)
+        fav = await s.get(Fav, (c.from_user.id, p.id))
+    cur = "NGN" if p.method == "bank" else "XTR"
+    txt = (f"<b>{esc(p.name)}</b>  <code>GH-P-{p.id:04d}</code>\n{esc(p.tier or '')}\n\n{esc(p.description or '')}\n\n"
+           f"<b>{money(p.price,cur)}</b> · {'Telegram Stars' if cur=='XTR' else 'Bank transfer'}")
+    mk_ = kb([[("🛒 Order", f"buy:{p.id}"), ("💔 Unfavourite" if fav else "❤️ Favourite", f"fv:{p.id}")], [("⬅️ Back","mk")]])
+    if p.video_id: await c.message.answer_video(p.video_id, caption=txt, reply_markup=mk_)
+    elif p.photo_id: await c.message.answer_photo(p.photo_id, caption=txt, reply_markup=mk_)
+    else: await c.message.answer(txt, reply_markup=mk_)
+    await c.answer()
+@r.callback_query(F.data.startswith("fv:"))
+async def fv(c: CallbackQuery):
+    pid = int(c.data[3:])
+    async with Session() as s, s.begin():
+        if not await feature_on(s, "favourites"): return await c.answer("Favourites are off", show_alert=True)
+        f = await s.get(Fav, (c.from_user.id, pid))
+        if f: await s.delete(f)
+        else: s.add(Fav(user_id=c.from_user.id, product_id=pid))
+    await c.answer("Updated")
+
+class Pay(StatesGroup): ref = State(); receipt = State()
+@r.callback_query(F.data.startswith("buy:"))
+async def buy(c: CallbackQuery):
+    async with Session() as s, s.begin():
+        p = await s.get(Product, int(c.data[4:]))
+        if not p or p.status != "published": return await c.answer("Not available", show_alert=True)
+        cur = "NGN" if p.method == "bank" else "XTR"
+        o = Order(user_id=c.from_user.id, product_id=p.id, product_name=p.name, amount=p.price, currency=cur)
+        s.add(o); await s.flush(); o.ref = f"GH-{now().year}-{o.id:06d}"
+        await audit(s, c.from_user.id, "order.create", o.ref)
+        bank = await s.get(Setting, "bank")
+    await safe_send(bot, settings.owner_id, text=f"🆕 New order <b>{o.ref}</b>\n{esc(o.product_name)} · {money(o.amount,cur)}\n{esc(c.from_user.full_name)}")
+    if cur == "XTR":
+        await bot.send_invoice(c.from_user.id, title=p.name[:32], description=f"Order {o.ref}", payload=o.ref, currency="XTR",
+                               prices=[LabeledPrice(label=p.name[:32], amount=o.amount)], provider_token="")
+    else:
+        b = bank.value if bank else "Bank details not set. Contact support."
+        await c.message.answer(f"Order <b>{o.ref}</b>\nPay exactly <b>{money(o.amount,cur)}</b> to:\n\n{esc(b)}\n\nUse <b>{o.ref}</b> as the narration, then tap below.",
+                               reply_markup=kb([[("✅ I have paid", f"paid:{o.id}")]]))
+    await c.answer()
+@r.pre_checkout_query()
+async def pre(q: PreCheckoutQuery):
+    async with Session() as s: o = (await s.scalars(select(Order).where(Order.ref == q.invoice_payload))).first()
+    await q.answer(ok=bool(o and o.status == "AWAITING_PAYMENT" and o.amount == q.total_amount and o.user_id == q.from_user.id), error_message="Order is no longer payable")
+@r.message(F.successful_payment)
+async def stars_paid(m: Message):
+    sp = m.successful_payment
+    async with Session() as s, s.begin():                     # Telegram itself verified this payment
+        o = (await s.scalars(select(Order).where(Order.ref == sp.invoice_payload))).first()
+        if not o or sp.total_amount != o.amount: return
+        if await move(s, o.id, "AWAITING_PAYMENT", "PAYMENT_CONFIRMED", pay_ref=sp.telegram_payment_charge_id, reviewed_by=0):
+            await audit(s, 0, "stars.confirmed", o.ref); await deliver(bot, s, o)
+    await m.answer("Payment received. Thank you.")
+@r.callback_query(F.data.startswith("paid:"))
+async def paid(c: CallbackQuery, state: FSMContext):
+    await state.update_data(oid=int(c.data[5:])); await state.set_state(Pay.ref)
+    await c.message.answer("Send your bank transaction reference as text."); await c.answer()
+@r.message(Pay.ref, F.text)
+async def pay_ref(m: Message, state: FSMContext):
+    ref = m.text.strip().upper()
+    if len(ref) < 6: return await m.answer("That looks too short. Send the full reference.")
+    await state.update_data(pref=ref); await state.set_state(Pay.receipt)
+    await m.answer("Now send a photo or file of your receipt.")
+@r.message(Pay.receipt, F.photo | F.document)
+async def pay_receipt(m: Message, state: FSMContext):
+    d = await state.get_data(); fid = m.photo[-1].file_id if m.photo else m.document.file_id
+    try:
+        async with Session() as s, s.begin():
+            o = await s.get(Order, d["oid"])
+            if o.user_id != m.from_user.id: return
+            if not await move(s, o.id, "AWAITING_PAYMENT", "PAYMENT_SUBMITTED", pay_ref=d["pref"], receipt_id=fid):
+                return await m.answer("This order was already submitted.")
+            await audit(s, m.from_user.id, "payment.submit", o.ref)
+    except IntegrityError: return await m.answer("This reference was already used. Check it and send again, or contact support.")
+    await state.clear(); await m.answer(f"Submitted for {o.ref}. A person will verify it against the bank record. You will be notified.")
+    await notify_reviewers(o)
+async def notify_reviewers(o):
+    async with Session() as s:
+        ids = {settings.owner_id} | set(await s.scalars(select(UserPermission.tg_id).where(UserPermission.perm == "payments.review")))
+    for i in ids: await safe_send(bot, i, text=f"💳 Payment submitted for <b>{o.ref}</b>", reply_markup=kb([[("Open", f"ao:{o.id}")]]))
+
+@r.callback_query(F.data == "my")
+async def my(c: CallbackQuery):
+    async with Session() as s: os_ = (await s.scalars(select(Order).where(Order.user_id == c.from_user.id).order_by(Order.id.desc()).limit(15))).all()
+    t = "\n".join(f"{o.ref} · {esc(o.product_name)} · {o.status.replace('_',' ').title()}" for o in os_) or "No orders yet."
+    await show(c, t, kb([[("⬅️ Back","home")]]))
+
+# support + relay: customers <-> staff, owner's personal account is never exposed
+class Relay(StatesGroup): to_customer = State(); to_staff = State()
+@r.callback_query(F.data == "sup")
+async def sup(c: CallbackQuery, state: FSMContext):
+    await state.set_state(Relay.to_staff); await c.message.answer("Type your message for support."); await c.answer()
+@r.message(Relay.to_staff, F.text)
+async def to_staff(m: Message, state: FSMContext):
+    async with Session() as s:
+        ids = {settings.owner_id} | set(await s.scalars(select(UserPermission.tg_id).where(UserPermission.perm == "support.reply")))
+    for i in ids: await safe_send(bot, i, text=f"💬 <b>{esc(m.from_user.full_name)}</b> (<code>{m.from_user.id}</code>):\n{esc(m.text)}", reply_markup=kb([[("Reply", f"rp:{m.from_user.id}")]]))
+    await state.clear(); await m.answer("Sent. We will reply here.")
+@r.callback_query(F.data.startswith("rp:"))
+async def rp(c: CallbackQuery, state: FSMContext):
+    async with Session() as s:
+        if not await can(s, c.from_user.id, "customers.reply"): return await c.answer("Access denied", show_alert=True)
+    await state.update_data(uid=int(c.data[3:])); await state.set_state(Relay.to_customer); await c.message.answer("Type your reply."); await c.answer()
+@r.message(Relay.to_customer, F.text)
+async def to_customer(m: Message, state: FSMContext):
+    d = await state.get_data()
+    async with Session() as s, s.begin():
+        if not await can(s, m.from_user.id, "customers.reply"): return await m.answer("Access denied")
+        await audit(s, m.from_user.id, "reply.customer", d["uid"])
+    await safe_send(bot, d["uid"], text=f"💬 <b>GAMEHUB support:</b>\n{esc(m.text)}", reply_markup=kb([[("Reply", "sup")]]))
+    await state.clear(); await m.answer("Sent.")
+
+# ---------------- admin ----------------
+@r.message(Command("admin"))
+async def admin(m: Message, state: FSMContext):
+    await state.clear()
+    async with Session() as s: p = await perms_of(s, m.from_user.id)
+    if not p: return await m.answer("Access denied.")
+    rows = []
+    if "payments.review" in p: rows.append([("💳 Payments","apay")])
+    if p & {"products.view","products.create"}: rows.append([("📦 Products","aprod"),("➕ New product","anew")])
+    if "categories.manage" in p: rows.append([("🗂 Categories","acat")])
+    if "moderators.manage" in p: rows.append([("👮 Moderators","amod"),("🎚 Features","afeat")])
+    if "bank.edit" in p: rows.append([("🏦 Bank details","abank"),("📜 Terms","aterms")])
+    if "settings.edit" in p: rows.append([("🛠 Maintenance on/off","amaint")])
+    if "audit.view" in p: rows.append([("🧾 Audit log","aaud")])
+    await m.answer("<b>Admin</b>", reply_markup=kb(rows))
+async def need(c, perm):
+    async with Session() as s: ok = await can(s, c.from_user.id, perm)
+    if not ok: await c.answer("Access denied", show_alert=True)
+    return ok
+
+@r.callback_query(F.data == "apay")
+async def apay(c: CallbackQuery):
+    if not await need(c, "payments.review"): return
+    async with Session() as s: os_ = (await s.scalars(select(Order).where(Order.status.in_(["PAYMENT_SUBMITTED","UNDER_REVIEW"])).order_by(Order.id))).all()
+    await show(c, "Payments waiting" if os_ else "Nothing waiting.", kb([[(f"{o.ref} · {money(o.amount,o.currency)}", f"ao:{o.id}")] for o in os_]))
+@r.callback_query(F.data.startswith("ao:"))
+async def ao(c: CallbackQuery):
+    if not await need(c, "payments.review"): return
+    async with Session() as s: o = await s.get(Order, int(c.data[3:])); u = await s.get(User, o.user_id)
+    rows = []
+    if o.status == "PAYMENT_SUBMITTED": rows.append([("🔎 Start review", f"ar:{o.id}")])
+    if o.status == "UNDER_REVIEW": rows.append([("✅ Confirm", f"ac:{o.id}"), ("❌ Reject", f"ax:{o.id}")])
+    rows.append([("💬 Reply to customer", f"rp:{o.user_id}")])
+    await c.message.answer(f"<b>{o.ref}</b> · {o.status.replace('_',' ').title()}\n{esc(o.product_name)} · {money(o.amount,o.currency)}\nCustomer: {esc(u.name or '')} (<code>{u.tg_id}</code>)\nBank reference: <code>{esc(o.pay_ref or '-')}</code>\n\nA receipt is not proof. Check your bank app.", reply_markup=kb(rows))
+    if o.receipt_id:
+        try: await c.message.answer_photo(o.receipt_id)
+        except TelegramBadRequest: await c.message.answer_document(o.receipt_id)
+    await c.answer()
+@r.callback_query(F.data.startswith("ar:"))
+async def ar(c: CallbackQuery):
+    if not await need(c, "payments.review"): return
+    async with Session() as s, s.begin():
+        o = await s.get(Order, int(c.data[3:]))
+        if await move(s, o.id, "PAYMENT_SUBMITTED", "UNDER_REVIEW", reviewed_by=c.from_user.id): await audit(s, c.from_user.id, "payment.review", o.ref)
+    await c.answer("Under review"); await c.message.edit_reply_markup(reply_markup=kb([[("✅ Confirm", f"ac:{o.id}"), ("❌ Reject", f"ax:{o.id}")]]))
+@r.callback_query(F.data.startswith("ac:"))
+async def ac(c: CallbackQuery):                                  # fresh confirmation before money action
+    if not await need(c, "payments.confirm"): return
+    async with Session() as s: o = await s.get(Order, int(c.data[3:]))
+    await c.message.answer(f"Did {money(o.amount,o.currency)} for <b>{o.ref}</b> actually arrive in your bank account?", reply_markup=kb([[("Yes, it arrived", f"ac2:{o.id}"), ("Cancel", "home")]])); await c.answer()
+@r.callback_query(F.data.startswith("ac2:"))
+async def ac2(c: CallbackQuery):
+    if not await need(c, "payments.confirm"): return
+    try:
+        async with Session() as s, s.begin():
+            o = await s.get(Order, int(c.data[4:]))
+            if not await move(s, o.id, "UNDER_REVIEW", "PAYMENT_CONFIRMED", reviewed_by=c.from_user.id): return await c.answer("Already handled", show_alert=True)
+            await audit(s, c.from_user.id, "payment.confirm", o.ref)
+            await s.refresh(o); await deliver(bot, s, o)
+    except Exception as e:
+        return await c.message.answer(f"Delivery failed, nothing was marked delivered. Try again. ({esc(str(e))[:100]})")
+    await safe_send(bot, o.user_id, text=f"✅ Payment for {o.ref} confirmed.")
+    await c.message.answer(f"{o.ref} confirmed and delivered."); await c.answer()
+@r.callback_query(F.data.startswith("ax:"))
+async def ax(c: CallbackQuery):
+    if not await need(c, "payments.confirm"): return
+    async with Session() as s, s.begin():
+        o = await s.get(Order, int(c.data[3:]))
+        if not await move(s, o.id, "UNDER_REVIEW", "PAYMENT_REJECTED", reviewed_by=c.from_user.id): return await c.answer("Already handled", show_alert=True)
+        await audit(s, c.from_user.id, "payment.reject", o.ref)
+    await safe_send(bot, o.user_id, text=f"❌ We could not verify payment for {o.ref}. Please contact support.")
+    await c.answer("Rejected")
+
+class New(StatesGroup): name = State(); cat = State(); tier = State(); price = State(); desc = State(); method = State(); media = State(); deliv = State()
+@r.callback_query(F.data == "anew")
+async def anew(c: CallbackQuery, state: FSMContext):
+    if not await need(c, "products.create"): return
+    await state.set_state(New.name); await c.message.answer("Product name?"); await c.answer()
+@r.message(New.name, F.text)
+async def n1(m: Message, state: FSMContext):
+    await state.update_data(name=m.text[:120]); await state.set_state(New.cat)
+    async with Session() as s: cats = (await s.scalars(select(Category).where(Category.active))).all()
+    await m.answer("Category?" if cats else "No categories. Add one in /admin first.", reply_markup=kb([[(x.name, f"nc:{x.id}")] for x in cats]))
+@r.callback_query(New.cat, F.data.startswith("nc:"))
+async def n2(c: CallbackQuery, state: FSMContext):
+    await state.update_data(cat=int(c.data[3:])); await state.set_state(New.tier); await c.message.answer("Tier (for example Prime 1)? Send - to skip."); await c.answer()
+@r.message(New.tier, F.text)
+async def n3(m: Message, state: FSMContext):
+    await state.update_data(tier=None if m.text == "-" else m.text[:30]); await state.set_state(New.method)
+    await m.answer("Payment method?", reply_markup=kb([[("Bank transfer (NGN)","nm:bank"),("Telegram Stars","nm:stars")]]))
+@r.callback_query(New.method, F.data.startswith("nm:"))
+async def n4(c: CallbackQuery, state: FSMContext):
+    await state.update_data(method=c.data[3:]); await state.set_state(New.price)
+    await c.message.answer("Price (whole number, in Naira or in Stars)?"); await c.answer()
+@r.message(New.price, F.text)
+async def n5(m: Message, state: FSMContext):
+    if not m.text.isdigit() or int(m.text) <= 0: return await m.answer("Send a whole number above zero.")
+    await state.update_data(price=int(m.text)); await state.set_state(New.desc); await m.answer("Description?")
+@r.message(New.desc, F.text)
+async def n6(m: Message, state: FSMContext):
+    await state.update_data(desc=m.text[:3000]); await state.set_state(New.media); await m.answer("Send a photo or video for the listing, or - to skip.")
+@r.message(New.media, F.photo | F.video | F.text)
+async def n7(m: Message, state: FSMContext):
+    if m.photo: await state.update_data(photo=m.photo[-1].file_id)
+    elif m.video: await state.update_data(video=m.video.file_id)
+    elif m.text != "-": return await m.answer("Send a photo, a video, or -")
+    await state.set_state(New.deliv); await m.answer("Delivery content sent to the buyer after approved payment: text, photo or file. Send - for none (staff delivers manually).")
+@r.message(New.deliv, F.text | F.photo | F.document)
+async def n8(m: Message, state: FSMContext):
+    d = await state.get_data(); kind = content = None
+    if m.photo: kind, content = "photo", m.photo[-1].file_id
+    elif m.document: kind, content = "document", m.document.file_id
+    elif m.text != "-": kind, content = "text", m.text
+    async with Session() as s, s.begin():
+        pub = await can(s, m.from_user.id, "products.publish")
+        p = Product(category_id=d["cat"], name=d["name"], tier=d.get("tier"), price=d["price"], method=d["method"], description=d["desc"],
+                    photo_id=d.get("photo"), video_id=d.get("video"), delivery_kind=kind, delivery_content=content,
+                    status="published" if pub else "pending_review", created_by=m.from_user.id)
+        s.add(p); await s.flush(); await audit(s, m.from_user.id, "product.create", p.id)
+    await state.clear(); await m.answer(f"Saved as {p.status.replace('_',' ')}.")
+    if not pub: await safe_send(bot, settings.owner_id, text=f"📝 Product awaiting review: {esc(p.name)}", reply_markup=kb([[("Open", f"pm:{p.id}")]]))
+
+@r.callback_query(F.data == "aprod")
+async def aprod(c: CallbackQuery):
+    if not await need(c, "products.view"): return
+    async with Session() as s: ps = (await s.scalars(select(Product).order_by(Product.id.desc()).limit(30))).all()
+    await show(c, "Products", kb([[(f"{p.name} · {p.status}", f"pm:{p.id}")] for p in ps]))
+@r.callback_query(F.data.startswith("pm:"))
+async def pm(c: CallbackQuery):
+    if not await need(c, "products.view"): return
+    async with Session() as s: p = await s.get(Product, int(c.data[3:]))
+    await show(c, f"<b>{esc(p.name)}</b> · {p.status} · {'featured' if p.featured else ''}", kb([
+        [("Publish", f"ps:{p.id}:published"), ("Unpublish", f"ps:{p.id}:unavailable")],
+        [("Archive", f"ps:{p.id}:archived"), ("⭐ Feature on/off", f"ps:{p.id}:feat")],
+        [("✏️ Name", f"pe:{p.id}:name"), ("✏️ Price", f"pe:{p.id}:price"), ("✏️ Description", f"pe:{p.id}:description")]]))
+@r.callback_query(F.data.startswith("ps:"))
+async def ps(c: CallbackQuery):
+    _, pid, val = c.data.split(":")
+    need_p = {"published": "products.publish", "archived": "products.archive"}.get(val, "products.edit")
+    if not await need(c, need_p): return
+    async with Session() as s, s.begin():
+        p = await s.get(Product, int(pid))
+        if val == "feat": p.featured = not p.featured
+        else: p.status = val
+        await audit(s, c.from_user.id, "product.update", pid, {"to": val})
+    await c.answer("Done")
+
+class Cat(StatesGroup): name = State()
+@r.callback_query(F.data == "acat")
+async def acat(c: CallbackQuery):
+    if not await need(c, "categories.manage"): return
+    async with Session() as s: cs = (await s.scalars(select(Category))).all()
+    await show(c, "Categories (tap to show/hide)", kb([[(("✅ " if x.active else "🚫 ") + x.name, f"ct:{x.id}")] for x in cs] + [[("➕ Add category","cadd")]]))
+@r.callback_query(F.data.startswith("ct:"))
+async def ct(c: CallbackQuery):
+    if not await need(c, "categories.manage"): return
+    async with Session() as s, s.begin():
+        x = await s.get(Category, int(c.data[3:])); x.active = not x.active; await audit(s, c.from_user.id, "category.toggle", x.id)
+    await acat(c)
+@r.callback_query(F.data == "cadd")
+async def cadd(c: CallbackQuery, state: FSMContext):
+    if not await need(c, "categories.manage"): return
+    await state.set_state(Cat.name); await c.message.answer("New category name?"); await c.answer()
+@r.message(Cat.name, F.text)
+async def cname(m: Message, state: FSMContext):
+    async with Session() as s, s.begin():
+        if not await can(s, m.from_user.id, "categories.manage"): return
+        s.add(Category(name=m.text[:80])); await audit(s, m.from_user.id, "category.add", m.text[:80])
+    await state.clear(); await m.answer("Added. Open /admin to see it.")
+
+@r.callback_query(F.data == "afeat")
+async def afeat(c: CallbackQuery):
+    if not await need(c, "features.toggle"): return
+    async with Session() as s: fs = (await s.scalars(select(Feature))).all()
+    await show(c, "Features (tap to switch)", kb([[(("🟢 " if f.enabled else "⚪ ") + f.label, f"ft:{f.key}")] for f in fs]))
+@r.callback_query(F.data.startswith("ft:"))
+async def ft(c: CallbackQuery):
+    if not await need(c, "features.toggle"): return
+    async with Session() as s, s.begin():
+        f = await s.get(Feature, c.data[3:]); f.enabled = not f.enabled; await audit(s, c.from_user.id, "feature.toggle", f.key, {"on": f.enabled})
+    await afeat(c)
+
+class Mod(StatesGroup): uid = State()
+@r.callback_query(F.data == "amod")
+async def amod(c: CallbackQuery):
+    if not await need(c, "moderators.manage"): return
+    async with Session() as s: ms = (await s.scalars(select(User).where(User.role == "moderator"))).all()
+    await show(c, "Moderators", kb([[(f"{u.name or u.tg_id} · {u.status}", f"mm:{u.tg_id}")] for u in ms] + [[("➕ Add by Telegram ID","madd")]]))
+@r.callback_query(F.data == "madd")
+async def madd(c: CallbackQuery, state: FSMContext):
+    if not await need(c, "moderators.manage"): return
+    await state.set_state(Mod.uid); await c.message.answer("Send the person's numeric Telegram ID. They must have started this bot once."); await c.answer()
+@r.message(Mod.uid, F.text)
+async def muid(m: Message, state: FSMContext):
+    async with Session() as s, s.begin():
+        if not await can(s, m.from_user.id, "moderators.manage"): return
+        if not m.text.isdigit() or is_owner(int(m.text)): return await m.answer("Invalid ID.")
+        u = await s.get(User, int(m.text))
+        if not u: return await m.answer("That person has not started the bot yet.")
+        u.role = "moderator"; u.status = "active"; await audit(s, m.from_user.id, "moderator.add", u.tg_id)
+    await state.clear(); await m.answer("Added with no permissions. Open Moderators to grant access.")
+async def modview(c, uid):
+    async with Session() as s: have = await perms_of(s, uid); u = await s.get(User, uid)
+    rows = [[(("✅ " if p in have else "⬜ ") + p, f"mt:{uid}:{i}")] for i, p in enumerate(GRANTABLE)]
+    rows.append([("⏸ Suspend / reactivate", f"msu:{uid}"), ("🗑 Remove", f"mrm:{uid}")])
+    await show(c, f"<b>{esc(u.name or str(uid))}</b> · {u.status}\nTap to grant or revoke.", kb(rows))
+@r.callback_query(F.data.startswith("mm:"))
+async def mm(c: CallbackQuery):
+    if await need(c, "permissions.manage"): await modview(c, int(c.data[3:]))
+@r.callback_query(F.data.startswith("mt:"))
+async def mt(c: CallbackQuery):
+    if not await need(c, "permissions.manage"): return
+    _, uid, i = c.data.split(":"); uid, perm = int(uid), GRANTABLE[int(i)]
+    async with Session() as s, s.begin():
+        row = await s.get(UserPermission, (uid, perm))
+        if row: await s.delete(row)
+        else: s.add(UserPermission(tg_id=uid, perm=perm))
+        await audit(s, c.from_user.id, "permission.toggle", uid, {"perm": perm, "on": row is None})
+    await modview(c, uid)
+@r.callback_query(F.data.startswith("msu:"))
+async def msu(c: CallbackQuery):
+    if not await need(c, "moderators.manage"): return
+    async with Session() as s, s.begin():
+        u = await s.get(User, int(c.data[4:])); u.status = "suspended" if u.status == "active" else "active"; await audit(s, c.from_user.id, "moderator.status", u.tg_id, {"to": u.status})
+    await modview(c, u.tg_id)
+@r.callback_query(F.data.startswith("mrm:"))
+async def mrm(c: CallbackQuery):
+    if not await need(c, "moderators.manage"): return
+    uid = int(c.data[4:])
+    async with Session() as s, s.begin():
+        u = await s.get(User, uid); u.role = "customer"
+        await s.execute(delete(UserPermission).where(UserPermission.tg_id == uid)); await audit(s, c.from_user.id, "moderator.remove", uid)
+    await amod(c)
+
+class Set(StatesGroup): bank = State(); terms = State()
+@r.callback_query(F.data.in_({"abank", "aterms"}))
+async def aset(c: CallbackQuery, state: FSMContext):
+    if not await need(c, "bank.edit"): return
+    k = c.data[1:]; await state.set_state(Set.bank if k == "bank" else Set.terms)
+    await c.message.answer("Send the new bank details (bank, account name, account number)." if k == "bank" else "Send the new terms text."); await c.answer()
+@r.message(Set.bank, F.text)
+@r.message(Set.terms, F.text)
+async def sset(m: Message, state: FSMContext):
+    key = "bank" if await state.get_state() == Set.bank.state else "terms"
+    async with Session() as s, s.begin():
+        if not await can(s, m.from_user.id, "bank.edit"): return
+        row = await s.get(Setting, key)
+        if row: row.value = m.text
+        else: s.add(Setting(key=key, value=m.text))
+        await audit(s, m.from_user.id, f"setting.{key}")
+    await state.clear(); await m.answer("Saved.")
+@r.callback_query(F.data == "aaud")
+async def aaud(c: CallbackQuery):
+    if not await need(c, "audit.view"): return
+    async with Session() as s: rows = (await s.scalars(select(Audit).order_by(Audit.id.desc()).limit(25))).all()
+    await show(c, "\n".join(f"{a.at:%d %b %H:%M} · <code>{a.actor}</code> · {a.action} {esc(a.target or '')}" for a in rows) or "Empty.")
+
+@r.errors()
+async def on_error(e: ErrorEvent):
+    logging.exception("handler error", exc_info=e.exception)
+    await safe_send(bot, settings.owner_id, text=f"⚠️ Error: {esc(repr(e.exception))[:300]}")
+    return True
+
+# ---------------- maintenance + product editing ----------------
+@r.callback_query(F.data == "amaint")
+async def amaint(c: CallbackQuery):
+    if not await need(c, "settings.edit"): return
+    async with Session() as s, s.begin():
+        row = await s.get(Setting, "maintenance")
+        if row: row.value = "0" if row.value == "1" else "1"
+        else: s.add(Setting(key="maintenance", value="1")); row = None
+        on = (row.value == "1") if row else True
+        await audit(s, c.from_user.id, "maintenance", detail={"on": on})
+    await c.answer("Maintenance ON" if on else "Maintenance OFF", show_alert=True)
+
+class Edit(StatesGroup): val = State()
+@r.callback_query(F.data.startswith("pe:"))
+async def pe(c: CallbackQuery, state: FSMContext):
+    if not await need(c, "products.edit"): return
+    _, pid, field = c.data.split(":")
+    await state.update_data(pid=int(pid), field=field); await state.set_state(Edit.val)
+    await c.message.answer(f"Send the new {field}."); await c.answer()
+@r.message(Edit.val, F.text)
+async def pe_val(m: Message, state: FSMContext):
+    d = await state.get_data(); f = d["field"]
+    if f == "price" and (not m.text.isdigit() or int(m.text) <= 0): return await m.answer("Send a whole number above zero.")
+    async with Session() as s, s.begin():
+        if not await can(s, m.from_user.id, "products.edit"): return await m.answer("Access denied")
+        p = await s.get(Product, d["pid"])
+        setattr(p, f, int(m.text) if f == "price" else m.text[:3000 if f == "description" else 120])
+        await audit(s, m.from_user.id, "product.edit", p.id, {"field": f})
+    await state.clear(); await m.answer("Updated. Existing orders keep their original price.")
