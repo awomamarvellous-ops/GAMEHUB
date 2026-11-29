@@ -1,3 +1,4 @@
+import os
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -6,7 +7,7 @@ class Settings(BaseSettings):
     bot_token: str
     owner_id: int            # the ONLY owner. Lives in env, never in the database.
     webhook_secret: str
-    base_url: str
+    base_url: str = ""
     database_url: str
     redis_url: str | None = None
 
@@ -18,3 +19,9 @@ class Settings(BaseSettings):
         return v
 
 settings = Settings()
+
+def public_url() -> str:
+    """BASE_URL if set, else Render's own address. Adds https:// and removes a trailing slash."""
+    u = (settings.base_url or os.getenv("RENDER_EXTERNAL_URL", "")).strip().rstrip("/")
+    if u and not u.startswith("http"): u = "https://" + u
+    return u

@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Header, HTTPException, Request
 from aiogram.types import Update
 from bot import bot, dp
-from config import settings
+from config import settings, public_url
 from db import init_db, engine, Session, Order, now
 
 logging.basicConfig(level=logging.INFO)
@@ -22,7 +22,7 @@ async def expire_loop():
 @asynccontextmanager
 async def lifespan(app):
     await init_db()
-    await bot.set_webhook(f"{settings.base_url}/webhook", secret_token=settings.webhook_secret,
+    await bot.set_webhook(f"{public_url()}/webhook", secret_token=settings.webhook_secret,
                           allowed_updates=dp.resolve_used_update_types())
     task = asyncio.create_task(expire_loop())
     yield
