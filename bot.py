@@ -12,10 +12,10 @@ from aiogram.types import (ErrorEvent, CallbackQuery, Message, InlineKeyboardBut
                            LabeledPrice, PreCheckoutQuery)
 from sqlalchemy import select, delete
 from sqlalchemy.exc import IntegrityError
-from .config import settings
-from .db import *
-from .perms import *
-from .services import move, deliver, safe_send
+from config import settings
+from db import *
+from perms import *
+from services import move, deliver, safe_send
 
 bot = Bot(settings.bot_token, default=DefaultBotProperties(parse_mode="HTML"))
 dp = Dispatcher(storage=RedisStorage.from_url(settings.redis_url) if settings.redis_url else MemoryStorage())

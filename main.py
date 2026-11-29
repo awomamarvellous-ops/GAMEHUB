@@ -4,9 +4,9 @@ from sqlalchemy import update
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Header, HTTPException, Request
 from aiogram.types import Update
-from .bot import bot, dp
-from .config import settings
-from .db import init_db, engine, Session, Order, now
+from bot import bot, dp
+from config import settings
+from db import init_db, engine, Session, Order, now
 
 logging.basicConfig(level=logging.INFO)
 

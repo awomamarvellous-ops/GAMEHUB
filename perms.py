@@ -1,7 +1,7 @@
 import json
 from sqlalchemy import select
-from .config import settings
-from .db import UserPermission, User, Audit
+from config import settings
+from db import UserPermission, User, Audit
 
 # The owner can grant these one by one.
 GRANTABLE = ["products.view","products.create","products.edit","products.publish","products.archive",

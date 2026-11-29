@@ -2,7 +2,7 @@ import asyncio, html
 from datetime import datetime, timezone
 from sqlalchemy import update
 from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError
-from .db import Order, Product, now
+from db import Order, Product, now
 
 # Only these moves are legal. Anything else is rejected.
 FLOW = {
