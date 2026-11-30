@@ -1,0 +1,41 @@
+# ASTRA settings. Secrets (tokens, API keys) are NEVER stored here: use environment variables.
+exchange:
+  name: bybit
+  market: spot
+  environment: simulation      # simulation | exchange_demo   (override with ASTRA_ENV)
+
+trading:
+  mode: auto                   # auto | manual   (change live with /auto on|off)
+  enabled: true
+
+strategy:
+  name: multi
+  version: "1.0.0"
+  timeframe: 1h
+  confirmation_timeframe: 4h
+  minimum_score: 75
+  min_risk_reward: 2.0
+
+risk:
+  risk_per_trade_pct: 0.5
+  maximum_open_trades: 4
+  max_open_risk_pct: 2.0       # all open stops combined may lose at most this much
+  daily_loss_limit_pct: 2.0
+  leverage: 1                  # spot only: no borrowing, must stay 1
+
+watchlist:
+  - BTC/USDT
+  - ETH/USDT
+  - SOL/USDT
+  - XRP/USDT
+
+telegram:
+  owner_id: 6218630803         # override with ASTRA_OWNER_ID
+
+safety:
+  allow_live_trading: false
+  allow_withdrawals: false
+  require_stop_loss: true
+
+database:
+  path: astra.db               # override with ASTRA_DB_PATH

@@ -1,70 +1,82 @@
-import asyncio, hmac, logging, time
-from contextlib import asynccontextmanager
-from datetime import timedelta
-from fastapi import FastAPI, Header, HTTPException, Request
-from sqlalchemy import select, delete, func
-from aiogram.types import Update
-from bot import bot, dp, restore_stock, kb
-import arena, extras
-dp.include_router(arena.ar); dp.include_router(extras.xr)
-from config import settings, public_url
-from db import init_db, engine, Session, Order, TEntry, MPay, Match, Setting, now
-from services import move, safe_send
+"""ASTRA entry point: wires everything together and never stops on a transient error."""
+import logging
+import sys
+import time
 
-logging.basicConfig(level=logging.INFO)
-last_remind = 0.0
+from astra_backup import BackupManager
+from astra_bot import Bot
+from astra_brokers import DemoBroker, SimBroker
+from astra_config import VERSION, ConfigError, load_env_file, load_settings
+from astra_db import connect
+from astra_exchange import DemoClient, ExchangeError
+from astra_guard import AccountGuard
+from astra_health import start_health_server, start_self_ping
+from astra_market import MultiSourceClient
+from astra_safety import validate_safety
+from astra_tg import TelegramAPI
 
-async def remind():
-    """Nudge the owner about manual work that is waiting (payments, verification, payouts)."""
-    global last_remind
-    old = now() - timedelta(minutes=30)
-    async with Session() as s:
-        pay = await s.scalar(select(func.count()).select_from(Order).where(Order.status.in_(["PAYMENT_SUBMITTED", "UNDER_REVIEW"]), Order.updated_at < old))
-        pay += await s.scalar(select(func.count()).select_from(TEntry).where(TEntry.status == "submitted"))
-        pay += await s.scalar(select(func.count()).select_from(MPay).where(MPay.status == "submitted"))
-        ver = await s.scalar(select(func.count()).select_from(Match).where(Match.status.in_(["VERIFYING", "DISPUTED"])))
-        due = await s.scalar(select(func.count()).select_from(Match).where(Match.payout_status == "due")) + await s.scalar(select(func.count()).select_from(MPay).where(MPay.status == "refund_due"))
-    if pay + ver + due and time.monotonic() - last_remind > 3600:
-        last_remind = time.monotonic()
-        await safe_send(bot, settings.owner_id, text=f"⏰ <b>Waiting on you</b>\n💳 Payments to check: {pay}\n🔎 Matches to verify/resolve: {ver}\n💸 Payouts/refunds due: {due}", reply_markup=kb([[("Open admin", "adm")]]))
+log = logging.getLogger("astra")
 
-async def daily_backup():
-    async with Session() as s:
-        row = await s.get(Setting, "last_backup")
-        if row and now() - __import__("datetime").datetime.fromisoformat(row.value) < timedelta(hours=24): return
-    await extras.send_backup(settings.owner_id, "💾 Daily backup")
-    async with Session() as s, s.begin():
-        row = await s.get(Setting, "last_backup")
-        if row: row.value = now().isoformat()
-        else: s.add(Setting(key="last_backup", value=now().isoformat()))
 
-async def housekeeping():
+def build_broker(settings, conn):
+    """Returns (broker, note, guard). The guard exists only for the Bybit demo account."""
+    if settings.exchange.environment == "exchange_demo":
+        if settings.bybit_key and settings.bybit_secret:
+            client = DemoClient(settings.bybit_key, settings.bybit_secret)
+            guard = AccountGuard(conn, client)
+            return DemoBroker(conn, settings.strategy.version, client, guard=guard), "", guard
+        return SimBroker(conn, settings.strategy.version), \
+            "Bybit demo keys not set, so Astra is using its own simulation.", None
+    return SimBroker(conn, settings.strategy.version), "", None
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, stream=sys.stdout, format="%(asctime)s %(levelname)s %(message)s")
+    load_env_file()
+    try:
+        settings = load_settings()
+        validate_safety(settings)
+    except ConfigError as exc:
+        log.error("Configuration problem: %s", exc)
+        sys.exit(1)
+    if not settings.telegram_token:
+        log.error("TELEGRAM_BOT_TOKEN is not set.")
+        sys.exit(1)
+
+    start_health_server(settings.port)          # first, so the host sees the service is alive
+    start_self_ping(settings.public_url)
+
+    api = TelegramAPI(settings.telegram_token)
+    delay = 5
     while True:
         try:
-            async with Session() as s, s.begin():
-                for o in (await s.scalars(select(Order).where(Order.status == "AWAITING_PAYMENT", Order.created_at < now() - timedelta(hours=24)))).all():
-                    if await move(s, o.id, "AWAITING_PAYMENT", "EXPIRED"): await restore_stock(s, o)
-                await s.execute(delete(TEntry).where(TEntry.status == "pending", TEntry.created_at < now() - timedelta(hours=3)))
-            await arena.sweep(); await remind(); await daily_backup()
-        except Exception: logging.exception("housekeeping")
-        await asyncio.sleep(600)
+            me = api.call("getMe")
+            api.call("deleteWebhook")
+            log.info("Connected as @%s", me.get("username"))
+            break
+        except ExchangeError as exc:
+            log.warning("%s - retrying in %ss", exc, delay)
+            time.sleep(delay)
+            delay = min(delay * 2, 60)
 
-@asynccontextmanager
-async def lifespan(app):
-    await init_db()
-    await bot.set_webhook(f"{public_url()}/webhook", secret_token=settings.webhook_secret, allowed_updates=dp.resolve_used_update_types())
-    task = asyncio.create_task(housekeeping())
-    yield
-    task.cancel(); await bot.session.close(); await engine.dispose()
+    backup = BackupManager(api, settings.owner_id, settings.backup_enabled)
+    restore_note = backup.restore_if_missing(settings.db_path)
+    log.info("Database: %s", restore_note)
+    conn = connect(settings.db_path)
+    backup.attach(conn)
 
-app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    broker, broker_note, guard = build_broker(settings, conn)
+    bot = Bot(settings, conn, api, MultiSourceClient(), broker, backup, guard)
+    bot.say("ASTRA v%s is online - %s.\nDatabase: %s.%s\nSend /status or /help" % (
+        VERSION, broker.label, restore_note, ("\n" + broker_note) if broker_note else ""))
+    log.info("Astra is running.")
+    while True:
+        try:
+            bot.poll()
+        except Exception:
+            log.exception("main loop error (continuing)")
+            time.sleep(5)
 
-@app.post("/webhook")
-async def webhook(req: Request, x_telegram_bot_api_secret_token: str | None = Header(None)):
-    if not hmac.compare_digest(x_telegram_bot_api_secret_token or "", settings.webhook_secret):
-        raise HTTPException(403)
-    await dp.feed_update(bot, Update.model_validate(await req.json(), context={"bot": bot}))
-    return {"ok": True}
 
-@app.get("/health")
-async def health(): return {"ok": True}
+if __name__ == "__main__":
+    main()
