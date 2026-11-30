@@ -34,6 +34,7 @@ class Throttle(BaseMiddleware):          # rate limit + block check
             t = time.monotonic()
             if t - self.last.get(u.id, 0) < 0.4: return
             self.last[u.id] = t
+            if len(self.last) > 5000: self.last.clear()      # keep memory small under heavy traffic
             async with Session() as s, s.begin():
                 row = await s.get(User, u.id)
                 if row is None:
@@ -113,23 +114,46 @@ async def mk(c: CallbackQuery):
     await show(c, "🛍 <b>Shop</b>\nPick a category" if cats else "🛍 <b>Shop</b>\nNo categories yet.", kb(rows + [[("⬅️ Back", "home")]]))
 
 INSTOCK = Product.stock.is_(None) | (Product.stock > 0)
-BUCKETS = {"0": ("All prices", None, None), "1": ("Under 5k", 0, 4999), "2": ("5k–20k", 5000, 20000), "3": ("Over 20k", 20001, None)}
-async def plist(c, title, q, base="", f="0", o="n"):
+def fmt(n): return f"{n // 1000}k" if n >= 1000 and n % 1000 == 0 else str(n)
+def nice(n):
+    if n < 100: return max(n, 1)
+    mag = 10 ** (len(str(n)) - 2); return round(n / mag) * mag
+async def edges_for(s, cat):
+    """Price steps for ONE category: the owner's own steps, else worked out from that category's prices."""
+    if cat.ranges:
+        try: return sorted({int(x) for x in cat.ranges.split(",") if x.strip()})[:5]
+        except ValueError: pass
+    prices = sorted((await s.scalars(select(Product.price).where(Product.category_id == cat.id, Product.status == "published", INSTOCK))).all())
+    if len(prices) < 6: return []
+    return sorted({nice(prices[len(prices) // 3]), nice(prices[2 * len(prices) // 3])})
+def make_buckets(edges):
+    b = {"0": ("All prices", None, None)}
+    if not edges: return b
+    b["1"] = (f"Under {fmt(edges[0])}", None, edges[0])
+    for i in range(1, len(edges)): b[str(i + 1)] = (f"{fmt(edges[i-1])}–{fmt(edges[i])}", edges[i - 1], edges[i])
+    b[str(len(edges) + 1)] = (f"{fmt(edges[-1])}+", edges[-1], None)
+    return b
+async def plist(c, title, q, base="", f="0", o="n", edges=()):
+    bk = make_buckets(list(edges)); f = f if f in bk else "0"
     q = q.where(Product.status == "published", INSTOCK)           # sold-out items never show
-    lo, hi = BUCKETS.get(f, BUCKETS["0"])[1:]
+    _, lo, hi = bk[f]
     if lo is not None: q = q.where(Product.price >= lo)
-    if hi is not None: q = q.where(Product.price <= hi)
+    if hi is not None: q = q.where(Product.price < hi)
     q = q.order_by({"n": Product.id.desc(), "l": Product.price.asc(), "h": Product.price.desc()}.get(o, Product.id.desc()))
     async with Session() as s: ps = (await s.scalars(q.limit(30))).all()
     rows = [[(f"{p.name} · {money(p.price,'NGN' if p.method=='bank' else 'XTR')}", f"p:{p.id}")] for p in ps]
     if base:
-        pr = [(("• " if k == f else "") + v[0], f"{base}:{k}:{o}") for k, v in BUCKETS.items()]
-        rows = [pr[:2], pr[2:], [(("• " if k == o else "") + lab, f"{base}:{f}:{k}") for k, lab in (("n", "🆕 Newest"), ("l", "⬆️ Price"), ("h", "⬇️ Price"))]] + rows
+        pr = [(("• " if k == f else "") + v[0], f"{base}:{k}:{o}") for k, v in bk.items()] if len(bk) > 1 else []
+        rows = [pr[i:i + 2] for i in range(0, len(pr), 2)] + [[(("• " if k == o else "") + lab, f"{base}:{f}:{k}") for k, lab in (("n", "🆕 Newest"), ("l", "⬆️ Price"), ("h", "⬇️ Price"))]] + rows
     await show(c, title if ps else "Nothing matches. Try another price range.", kb(rows + [[("⬅️ Back", "mk")]]))
 @r.callback_query(F.data.startswith("c:"))
 async def cat(c: CallbackQuery):
     parts = c.data[2:].split(":"); cid = int(parts[0]); f = parts[1] if len(parts) > 1 else "0"; o = parts[2] if len(parts) > 2 else "n"
-    await plist(c, "Products", select(Product).where(Product.category_id == cid), base=f"c:{cid}", f=f, o=o)
+    async with Session() as s:
+        ct = await s.get(Category, cid)
+        if not ct: return await c.answer("Not found", show_alert=True)
+        edges = await edges_for(s, ct)
+    await plist(c, f"<b>{esc(ct.name)}</b>", select(Product).where(Product.category_id == cid), base=f"c:{cid}", f=f, o=o, edges=edges)
 @r.callback_query(F.data == "feat")
 async def feat(c: CallbackQuery): await plist(c, "Featured", select(Product).where(Product.featured))
 @r.callback_query(F.data == "new")
@@ -619,7 +643,7 @@ async def cm(c: CallbackQuery):
     if not await need(c, "categories.manage"): return
     async with Session() as s: x = await s.get(Category, int(c.data[3:]))
     await show(c, f"<b>{esc(x.name)}</b> · {'visible' if x.active else 'hidden'}", kb([
-        [("👁 Show/Hide", f"ct:{x.id}"), ("✏️ Rename", f"cr:{x.id}")], [("🗑 Delete", f"cd:{x.id}")], [("⬅️ Back", "acat")]]))
+        [("👁 Show/Hide", f"ct:{x.id}"), ("✏️ Rename", f"cr:{x.id}")], [("💰 Price ranges", f"crg:{x.id}"), ("🗑 Delete", f"cd:{x.id}")], [("⬅️ Back", "acat")]]))
 class CatEdit(StatesGroup): val = State()
 @r.callback_query(F.data.startswith("cr:"))
 async def cr(c: CallbackQuery, state: FSMContext):

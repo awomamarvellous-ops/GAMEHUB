@@ -266,3 +266,24 @@ async def tc_val(m: Message, state: FSMContext):
         if not await can(s, m.from_user.id, "tournaments.manage"): return await m.answer("Access denied")
         t = await s.get(Tournament, d["tid"]); t.cost = int(m.text); await audit(s, m.from_user.id, "tournament.cost", d["tid"], {"cost": int(m.text)})
     await state.clear(); await m.answer("Saved.", reply_markup=kb([[("🏆 Tournaments", "atour")]]))
+
+# ================= per-category price ranges =================
+class RG(StatesGroup): val = State()
+@xr.callback_query(F.data.startswith("crg:"))
+async def crg(c: CallbackQuery, state: FSMContext):
+    if not await need(c, "categories.manage"): return
+    await state.update_data(cid=int(c.data[4:])); await state.set_state(RG.val)
+    await c.message.answer("Send the price steps for THIS category, separated by commas (up to 5).\nExample: <code>5000, 20000, 50000</code> gives Under 5k, 5k–20k, 20k–50k, 50k+.\nSend - to let the bot work the ranges out from the category's prices."); await c.answer()
+@xr.message(RG.val, F.text)
+async def rg_val(m: Message, state: FSMContext):
+    d = await state.get_data(); t = m.text.strip()
+    if t == "-": val = None
+    else:
+        try: nums = sorted({int(x) for x in t.replace(" ", "").split(",") if x})
+        except ValueError: return await m.answer("Send numbers separated by commas, like: 5000, 20000, 50000")
+        if not nums or len(nums) > 5 or nums[0] <= 0: return await m.answer("Send 1 to 5 numbers above zero.")
+        val = ",".join(map(str, nums))
+    async with Session() as s, s.begin():
+        if not await can(s, m.from_user.id, "categories.manage"): return await m.answer("Access denied")
+        x = await s.get(Category, d["cid"]); x.ranges = val; await audit(s, m.from_user.id, "category.ranges", d["cid"], {"ranges": val})
+    await state.clear(); await m.answer("Saved. Customers now see these price filters in that category.", reply_markup=kb([[("🗂 Categories", "acat")]]))

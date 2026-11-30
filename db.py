@@ -28,6 +28,7 @@ class Category(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(80))
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+    ranges: Mapped[str | None] = mapped_column(String(80))      # price steps for this category, e.g. 5000,20000,50000
 
 class Feature(Base):
     __tablename__ = "features"
@@ -212,6 +213,15 @@ async def init_db():
                   "ALTER TABLE tournament_entries ADD COLUMN IF NOT EXISTS reviewed_by BIGINT",
                   "ALTER TABLE tournament_entries ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT now()",
                   "CREATE UNIQUE INDEX IF NOT EXISTS ix_tentry_payref ON tournament_entries(pay_ref)",
+                  "ALTER TABLE categories ADD COLUMN IF NOT EXISTS ranges VARCHAR(80)",
+                  "CREATE INDEX IF NOT EXISTS ix_orders_status ON orders(status)",
+                  "CREATE INDEX IF NOT EXISTS ix_orders_user ON orders(user_id)",
+                  "CREATE INDEX IF NOT EXISTS ix_matches_status ON matches(status)",
+                  "CREATE INDEX IF NOT EXISTS ix_matches_a ON matches(a_id)",
+                  "CREATE INDEX IF NOT EXISTS ix_matches_b ON matches(b_id)",
+                  "CREATE INDEX IF NOT EXISTS ix_tentries_t ON tournament_entries(tournament_id)",
+                  "CREATE INDEX IF NOT EXISTS ix_products_cat ON products(category_id, status)",
+                  "CREATE INDEX IF NOT EXISTS ix_evidence_match ON evidence(match_id)",
                   "ALTER TABLE products ADD COLUMN IF NOT EXISTS cost INTEGER DEFAULT 0",
                   "ALTER TABLE products ADD COLUMN IF NOT EXISTS stock INTEGER",
                   "ALTER TABLE orders ADD COLUMN IF NOT EXISTS cost INTEGER DEFAULT 0",

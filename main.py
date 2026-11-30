@@ -1,4 +1,4 @@
-import asyncio, hmac, logging, time
+import asyncio, collections, hmac, logging, time
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from fastapi import FastAPI, Header, HTTPException, Request
@@ -13,6 +13,7 @@ from services import move, safe_send
 
 logging.basicConfig(level=logging.INFO)
 last_remind = 0.0
+SEEN = collections.OrderedDict()      # recent update ids, so a Telegram retry is never processed twice
 
 async def remind():
     """Nudge the owner about manual work that is waiting (payments, verification, payouts)."""
@@ -63,7 +64,11 @@ app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
 async def webhook(req: Request, x_telegram_bot_api_secret_token: str | None = Header(None)):
     if not hmac.compare_digest(x_telegram_bot_api_secret_token or "", settings.webhook_secret):
         raise HTTPException(403)
-    await dp.feed_update(bot, Update.model_validate(await req.json(), context={"bot": bot}))
+    upd = Update.model_validate(await req.json(), context={"bot": bot})
+    if upd.update_id in SEEN: return {"ok": True}
+    SEEN[upd.update_id] = 1
+    if len(SEEN) > 3000: SEEN.popitem(last=False)
+    await dp.feed_update(bot, upd)
     return {"ok": True}
 
 @app.get("/health")
