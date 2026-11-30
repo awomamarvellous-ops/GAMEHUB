@@ -88,12 +88,25 @@ class Tournament(Base):
     starts: Mapped[str | None] = mapped_column(String(80))
     slots: Mapped[int] = mapped_column(Integer, default=32)
     status: Mapped[str] = mapped_column(String(10), default="open")   # open | closed
+    fee: Mapped[int] = mapped_column(Integer, default=0)               # Telegram Stars, 0 = free
+    prize: Mapped[str | None] = mapped_column(Text)
+    flyer_id: Mapped[str | None] = mapped_column(String(300))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 class TEntry(Base):
     __tablename__ = "tournament_entries"
     tournament_id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    charge_id: Mapped[str | None] = mapped_column(String(120))        # Stars payment id, used for refunds
+
+class Page(Base):
+    __tablename__ = "pages"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    title: Mapped[str] = mapped_column(String(40))
+    body: Mapped[str] = mapped_column(Text)
+    photo_id: Mapped[str | None] = mapped_column(String(300))
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    sort: Mapped[int] = mapped_column(Integer, default=0)
 
 class Audit(Base):
     __tablename__ = "audit_logs"
@@ -116,6 +129,11 @@ FEATURES = [("favourites","Favourites"),("featured","Featured products"),("new_a
 async def init_db():
     async with engine.begin() as c:
         await c.run_sync(Base.metadata.create_all)
+        for q in ("ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS fee INTEGER DEFAULT 0",
+                  "ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS prize TEXT",
+                  "ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS flyer_id VARCHAR(300)",
+                  "ALTER TABLE tournament_entries ADD COLUMN IF NOT EXISTS charge_id VARCHAR(120)"):
+            await c.execute(text(q))          # upgrades tables created by an earlier version
         # audit log is append-only at database level
         await c.execute(text("""CREATE OR REPLACE FUNCTION audit_block() RETURNS trigger AS $$
           BEGIN RAISE EXCEPTION 'audit_logs is append-only'; END; $$ LANGUAGE plpgsql"""))

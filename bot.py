@@ -58,20 +58,44 @@ async def show(ev, text, markup=None):
     if isinstance(ev, CallbackQuery): await ev.answer()
 
 async def home_kb(uid):
-    rows = [list(x) for x in HOME]
-    async with Session() as s: p = await perms_of(s, uid); tour_on = await feature_on(s, "tournaments")
-    if tour_on: rows.insert(2, [("🏆 Tournaments", "tour")])
+    async with Session() as s:
+        p = await perms_of(s, uid)
+        on = {f.key: f.enabled for f in (await s.scalars(select(Feature))).all()}
+        pages = (await s.scalars(select(Page).where(Page.active).order_by(Page.sort, Page.id))).all()
+    items = [("🛍 Marketplace", "mk")]
+    if on.get("featured"): items.append(("⭐ Featured", "feat"))
+    if on.get("new_arrivals"): items.append(("🆕 New arrivals", "new"))
+    if on.get("tournaments"): items.append(("🏆 Tournaments", "tour"))
+    items.append(("📦 My orders", "my"))
+    if on.get("favourites"): items.append(("❤️ Favourites", "favs"))
+    items += [(pg.title, f"pg:{pg.id}") for pg in pages]
+    if on.get("support"): items.append(("💬 Support", "sup"))
+    items.append(("📜 Terms", "terms"))
+    rows = [items[i:i + 2] for i in range(0, len(items), 2)]
     if p: rows.append([("⚙️ Admin panel", "adm")])
     return kb(rows)
 async def feature_on(s, k): f = await s.get(Feature, k); return bool(f and f.enabled)
 
 # ---------------- customer ----------------
+DEFAULT_WELCOME = ("<b>Welcome to GAMEHUB, {name}!</b> 🎮\nGaming gear, services and tournaments, all in one place.\n\n"
+                   "✅ Every payment is checked by a real person\n🔒 We never sell or transfer game accounts\n\nChoose an option below 👇")
+async def send_home(m, uid, name):
+    async with Session() as s:
+        t = await s.get(Setting, "welcome_text"); ph = await s.get(Setting, "welcome_photo")
+    text = esc(t.value).replace("{name}", esc(name)) if t else DEFAULT_WELCOME.replace("{name}", esc(name))
+    mk = await home_kb(uid)
+    if ph:
+        try: return await m.answer_photo(ph.value, caption=text[:1024], reply_markup=mk)
+        except TelegramBadRequest: pass
+    await m.answer(text, reply_markup=mk)
+
 @r.message(CommandStart())
 async def start(m: Message, state: FSMContext):
-    await state.clear()
-    await m.answer("<b>Welcome to GAMEHUB</b>\nGaming gear, services and tournaments. Every payment is checked by a person before delivery.\n\nWe never sell or transfer game accounts.", reply_markup=await home_kb(m.from_user.id))
+    await state.clear(); await send_home(m, m.from_user.id, m.from_user.first_name or "friend")
 @r.callback_query(F.data == "home")
-async def home(c: CallbackQuery, state: FSMContext): await state.clear(); await show(c, "<b>GAMEHUB</b>", await home_kb(c.from_user.id))
+async def home(c: CallbackQuery, state: FSMContext):
+    await state.clear(); await send_home(c.message, c.from_user.id, c.from_user.first_name or "friend"); await c.answer()
+
 @r.callback_query(F.data == "terms")
 async def terms(c: CallbackQuery):
     async with Session() as s: t = await s.get(Setting, "terms")
@@ -102,11 +126,11 @@ async def product(c: CallbackQuery):
         if not p or p.status != "published": return await c.answer("Not available", show_alert=True)
         fav = await s.get(Fav, (c.from_user.id, p.id))
     cur = "NGN" if p.method == "bank" else "XTR"
-    txt = (f"<b>{esc(p.name)}</b>  <code>GH-P-{p.id:04d}</code>\n{esc(p.tier or '')}\n\n{esc(p.description or '')}\n\n"
-           f"<b>{money(p.price,cur)}</b> · {'Telegram Stars' if cur=='XTR' else 'Bank transfer'}")
+    txt = (f"✨ <b>{esc(p.name)}</b>\n" + (f"🏷 {esc(p.tier)}   " if p.tier else "") + f"🆔 <code>GH-P-{p.id:04d}</code>\n\n{esc(p.description or '')}\n\n"
+           f"💰 <b>{money(p.price,cur)}</b>   {'⭐ Telegram Stars' if cur=='XTR' else '🏦 Bank transfer'}")
     mk_ = kb([[("🛒 Order", f"buy:{p.id}"), ("💔 Unfavourite" if fav else "❤️ Favourite", f"fv:{p.id}")], [("⬅️ Back","mk")]])
-    if p.video_id: await c.message.answer_video(p.video_id, caption=txt, reply_markup=mk_)
-    elif p.photo_id: await c.message.answer_photo(p.photo_id, caption=txt, reply_markup=mk_)
+    if p.video_id: await c.message.answer_video(p.video_id, caption=txt[:1024], reply_markup=mk_)
+    elif p.photo_id: await c.message.answer_photo(p.photo_id, caption=txt[:1024], reply_markup=mk_)
     else: await c.message.answer(txt, reply_markup=mk_)
     await c.answer()
 @r.callback_query(F.data.startswith("fv:"))
@@ -141,11 +165,20 @@ async def buy(c: CallbackQuery):
     await c.answer()
 @r.pre_checkout_query()
 async def pre(q: PreCheckoutQuery):
-    async with Session() as s: o = (await s.scalars(select(Order).where(Order.ref == q.invoice_payload))).first()
+    pl = q.invoice_payload
+    if pl.startswith("T-"):                       # tournament entry fee
+        _, tid, uid = pl.split("-"); tid, uid = int(tid), int(uid)
+        async with Session() as s:
+            t = await s.get(Tournament, tid); j = await s.get(TEntry, (tid, uid))
+            n = await s.scalar(select(func.count()).select_from(TEntry).where(TEntry.tournament_id == tid))
+        ok = bool(t and t.status == "open" and not j and n < t.slots and t.fee == q.total_amount and uid == q.from_user.id)
+        return await q.answer(ok=ok, error_message="Registration is closed, full, or you are already in.")
+    async with Session() as s: o = (await s.scalars(select(Order).where(Order.ref == pl))).first()
     await q.answer(ok=bool(o and o.status == "AWAITING_PAYMENT" and o.amount == q.total_amount and o.user_id == q.from_user.id), error_message="Order is no longer payable")
 @r.message(F.successful_payment)
 async def stars_paid(m: Message):
     sp = m.successful_payment
+    if sp.invoice_payload.startswith("T-"): return await tourn_paid(m, sp)
     async with Session() as s, s.begin():                     # Telegram itself verified this payment
         o = (await s.scalars(select(Order).where(Order.ref == sp.invoice_payload))).first()
         if not o or sp.total_amount != o.amount: return
@@ -502,6 +535,8 @@ def admin_rows(p):
     if "moderators.manage" in p: rows.append([("👮 Moderators", "amod"), ("🎚 Features", "afeat")])
     if "analytics.view" in p: rows.append([("📊 Overview", "aover")])
     if "announcements.send" in p: rows.append([("📣 Broadcast", "abc")])
+    if "pages.manage" in p: rows.append([("🧩 Custom pages", "apg")])
+    if "settings.edit" in p: rows.append([("👋 Welcome message", "awel")])
     if "bank.edit" in p: rows.append([("🏦 Bank details", "abank"), ("📜 Terms", "aterms")])
     if "settings.edit" in p: rows.append([("🛠 Maintenance on/off", "amaint")])
     if "audit.view" in p: rows.append([("🧾 Audit log", "aaud")])
@@ -614,9 +649,21 @@ async def tour(c: CallbackQuery):
         ts = (await s.scalars(select(Tournament).where(Tournament.status == "open").order_by(Tournament.id.desc()))).all()
     await show(c, "🏆 <b>Tournaments</b>" if ts else "No tournaments right now. Check back soon.",
                kb([[(t.name, f"tv:{t.id}")] for t in ts] + [[("⬅️ Back", "home")]]))
+async def view(c, text, mk, photo=None):
+    m = c.message
+    try:
+        if photo and m.photo: await m.edit_caption(caption=text[:1024], reply_markup=mk)
+        elif photo: await m.answer_photo(photo, caption=text[:1024], reply_markup=mk)
+        elif m.photo: await m.answer(text, reply_markup=mk)
+        else: await m.edit_text(text, reply_markup=mk)
+    except TelegramBadRequest as e:
+        if "not modified" not in str(e): await m.answer(text, reply_markup=mk)
+    await c.answer()
+
 @r.callback_query(F.data.startswith(("tv:", "tj:", "tl:")))      # all three prefixes are 3 characters
 async def tv(c: CallbackQuery):
     act, tid, uid = c.data[:2], int(c.data[3:]), c.from_user.id
+    invoice = False
     async with Session() as s, s.begin():
         t = await s.get(Tournament, tid)
         if not t or t.status != "open": return await c.answer("This tournament is closed.", show_alert=True)
@@ -624,15 +671,25 @@ async def tv(c: CallbackQuery):
         joined = await s.get(TEntry, (tid, uid))
         if act == "tj" and not joined:
             if n >= t.slots: return await c.answer("Sorry, it is full.", show_alert=True)
-            s.add(TEntry(tournament_id=tid, user_id=uid)); n += 1; joined = True
-        elif act == "tl" and joined:
+            if t.fee > 0: invoice = True
+            else: s.add(TEntry(tournament_id=tid, user_id=uid)); n += 1; joined = True
+        elif act == "tl" and joined and t.fee == 0:
             await s.delete(joined); n -= 1; joined = None
-    rows = [[("Leave", f"tl:{tid}")] if joined else [("✅ Join", f"tj:{tid}")] if n < t.slots else [], [("⬅️ Back", "tour")]]
-    await show(c, f"🏆 <b>{esc(t.name)}</b>\n{esc(t.description or '')}\n\n🗓 {esc(t.starts or 'TBA')}\n👥 {n}/{t.slots} registered"
-                  + ("\n\n✅ You are registered." if joined else ""), kb([x for x in rows if x]))
+    if invoice:
+        await bot.send_invoice(uid, title=t.name[:32], description=f"Entry fee for {t.name}"[:250], payload=f"T-{tid}-{uid}",
+                               currency="XTR", prices=[LabeledPrice(label="Entry fee", amount=t.fee)], provider_token="")
+        return await c.answer("Pay the entry fee to finish registering.")
+    text = (f"🏆 <b>{esc(t.name)}</b>\n{esc(t.description or '')}\n\n"
+            + (f"🎁 <b>Prizes:</b> {esc(t.prize)}\n" if t.prize else "")
+            + f"💰 <b>Entry:</b> {str(t.fee) + ' ★' if t.fee else 'Free'}\n🗓 {esc(t.starts or 'TBA')}\n👥 {n}/{t.slots} registered"
+            + ("\n\n✅ You are registered. Room details will be sent here before the start." if joined else ""))
+    if joined: rows = [[("Leave", f"tl:{tid}")]] if t.fee == 0 else []
+    elif n < t.slots: rows = [[(f"✅ Join · {t.fee} ★" if t.fee else "✅ Join · free", f"tj:{tid}")]]
+    else: rows = [[("Full", "tour")]]
+    await view(c, text, kb(rows + [[("⬅️ Back", "tour")]]), t.flyer_id)
 
 # ---- tournaments (admin)
-class NT(StatesGroup): name = State(); desc = State(); starts = State(); slots = State()
+class NT(StatesGroup): name = State(); desc = State(); starts = State(); slots = State(); fee = State(); prize = State(); flyer = State()
 @r.callback_query(F.data == "atour")
 async def atour(c: CallbackQuery):
     if not await need(c, "tournaments.manage"): return
@@ -655,17 +712,32 @@ async def nt3(m: Message, state: FSMContext):
 @r.message(NT.slots, F.text)
 async def nt4(m: Message, state: FSMContext):
     if not m.text.isdigit() or int(m.text) < 1: return await m.answer("Send a number, like 32.")
+    await state.update_data(slots=int(m.text)); await state.set_state(NT.fee)
+    await m.answer("Entry fee in Telegram Stars? Send 0 for free entry.\n(Telegram requires Stars for paid digital entries inside bots.)")
+@r.message(NT.fee, F.text)
+async def nt5(m: Message, state: FSMContext):
+    if not m.text.isdigit(): return await m.answer("Send a whole number, like 100, or 0 for free.")
+    await state.update_data(fee=int(m.text)); await state.set_state(NT.prize)
+    await m.answer("Prizes? Example: 1st ₦50,000 · 2nd ₦20,000. Send - to skip.")
+@r.message(NT.prize, F.text)
+async def nt6(m: Message, state: FSMContext):
+    await state.update_data(prize=None if m.text == "-" else m.text[:500]); await state.set_state(NT.flyer)
+    await m.answer("Send the tournament flyer as a photo, or - to skip.")
+@r.message(NT.flyer, F.photo | F.text)
+async def nt7(m: Message, state: FSMContext):
+    if not m.photo and m.text != "-": return await m.answer("Send the flyer as a photo, or -")
     d = await state.get_data()
     async with Session() as s, s.begin():
         if not await can(s, m.from_user.id, "tournaments.manage"): return await m.answer("Access denied")
-        t = Tournament(name=d["name"], description=d["desc"], starts=d["starts"], slots=int(m.text), status="open")
+        t = Tournament(name=d["name"], description=d["desc"], starts=d["starts"], slots=d["slots"], fee=d["fee"], prize=d["prize"],
+                       flyer_id=m.photo[-1].file_id if m.photo else None, status="open")
         s.add(t); await s.flush(); await audit(s, m.from_user.id, "tournament.create", t.id)
     await state.clear(); await m.answer("Tournament created and open for registration.", reply_markup=kb([[("🏆 Tournaments", "atour")]]))
 async def tmenu(c, tid):
     async with Session() as s:
         t = await s.get(Tournament, tid); n = await s.scalar(select(func.count()).select_from(TEntry).where(TEntry.tournament_id == tid))
     await show(c, f"🏆 <b>{esc(t.name)}</b> · {t.status}\n🗓 {esc(t.starts or '')}\n👥 {n}/{t.slots}", kb([
-        [("Open/Close", f"tst:{tid}"), ("👥 Players", f"tpl:{tid}")], [("🗑 Delete", f"tdl:{tid}")], [("⬅️ Back", "atour")]]))
+        [("Open/Close", f"tst:{tid}"), ("👥 Players", f"tpl:{tid}")], [("📨 Message players", f"tms:{tid}"), ("🗑 Delete", f"tdl:{tid}")], [("⬅️ Back", "atour")]]))
 @r.callback_query(F.data.startswith("atm:"))
 async def atm(c: CallbackQuery):
     if await need(c, "tournaments.manage"): await tmenu(c, int(c.data[4:]))
@@ -692,6 +764,136 @@ async def tdy(c: CallbackQuery):
     if not await need(c, "tournaments.manage"): return
     tid = int(c.data[4:])
     async with Session() as s, s.begin():
+        ents = (await s.scalars(select(TEntry).where(TEntry.tournament_id == tid, TEntry.charge_id.is_not(None)))).all()
+        for e in ents:                                           # paid players get their Stars back
+            try: await bot.refund_star_payment(e.user_id, e.charge_id)
+            except Exception: logging.exception("refund failed")
         await s.execute(delete(TEntry).where(TEntry.tournament_id == tid)); await s.execute(delete(Tournament).where(Tournament.id == tid))
-        await audit(s, c.from_user.id, "tournament.delete", tid)
-    await c.answer("Deleted"); await atour(c)
+        await audit(s, c.from_user.id, "tournament.delete", tid, {"refunded": len(ents)})
+    await c.answer("Deleted. Paid entries were refunded."); await atour(c)
+
+async def tourn_paid(m, sp):
+    _, tid, uid = sp.invoice_payload.split("-"); tid, uid = int(tid), int(uid)
+    async with Session() as s, s.begin():
+        t = await s.get(Tournament, tid)
+        if await s.get(TEntry, (tid, uid)): return
+        n = await s.scalar(select(func.count()).select_from(TEntry).where(TEntry.tournament_id == tid))
+        if n >= t.slots:
+            try: await bot.refund_star_payment(uid, sp.telegram_payment_charge_id)
+            except Exception: logging.exception("refund failed")
+            return await m.answer("Sorry, the tournament just filled up. Your Stars were refunded.")
+        s.add(TEntry(tournament_id=tid, user_id=uid, charge_id=sp.telegram_payment_charge_id))
+        await audit(s, uid, "tournament.paid", tid, {"stars": sp.total_amount})
+    await m.answer(f"✅ You are registered for <b>{esc(t.name)}</b>. Room details will be sent here before the start.")
+    await safe_send(bot, settings.owner_id, text=f"🏆 {esc(m.from_user.full_name)} paid {sp.total_amount} ★ for {esc(t.name)}")
+
+# ---- message all players of a tournament (room ID, password, reminders)
+class TM(StatesGroup): text = State()
+@r.callback_query(F.data.startswith("tms:"))
+async def tms(c: CallbackQuery, state: FSMContext):
+    if not await need(c, "tournaments.manage"): return
+    await state.update_data(tid=int(c.data[4:])); await state.set_state(TM.text)
+    await c.message.answer("Type the message for all registered players (for example the room ID and password)."); await c.answer()
+@r.message(TM.text, F.text)
+async def tm_send(m: Message, state: FSMContext):
+    d = await state.get_data()
+    async with Session() as s, s.begin():
+        if not await can(s, m.from_user.id, "tournaments.manage"): return await m.answer("Access denied")
+        t = await s.get(Tournament, d["tid"]); ids = list(await s.scalars(select(TEntry.user_id).where(TEntry.tournament_id == d["tid"])))
+        await audit(s, m.from_user.id, "tournament.message", d["tid"], {"n": len(ids)})
+    await state.clear(); await m.answer(f"Sending to {len(ids)} players...")
+    asyncio.create_task(_bc(ids, f"{t.name}\n\n{m.text}", m.from_user.id))
+
+# ---- welcome message + image
+async def put(s, key, val):
+    row = await s.get(Setting, key)
+    if row: row.value = val
+    else: s.add(Setting(key=key, value=val))
+class Wel(StatesGroup): text = State(); photo = State()
+@r.callback_query(F.data == "awel")
+async def awel(c: CallbackQuery):
+    if not await need(c, "settings.edit"): return
+    await show(c, "👋 <b>Welcome message</b>\nCustomers see this after /start. Use {name} where their first name should appear.", kb([
+        [("✏️ Edit text", "awt"), ("🖼 Set image", "awp")], [("👀 Preview", "awv"), ("♻️ Reset", "awr")], [("⬅️ Back", "adm")]]))
+@r.callback_query(F.data == "awt")
+async def awt(c: CallbackQuery, state: FSMContext):
+    if not await need(c, "settings.edit"): return
+    await state.set_state(Wel.text); await c.message.answer("Send the new welcome text (up to 900 characters)."); await c.answer()
+@r.message(Wel.text, F.text)
+async def wel_text(m: Message, state: FSMContext):
+    async with Session() as s, s.begin():
+        if not await can(s, m.from_user.id, "settings.edit"): return await m.answer("Access denied")
+        await put(s, "welcome_text", m.text[:900]); await audit(s, m.from_user.id, "welcome.text")
+    await state.clear(); await m.answer("Saved.", reply_markup=kb([[("👀 Preview", "awv")]]))
+@r.callback_query(F.data == "awp")
+async def awp(c: CallbackQuery, state: FSMContext):
+    if not await need(c, "settings.edit"): return
+    await state.set_state(Wel.photo); await c.message.answer("Send the welcome image as a photo."); await c.answer()
+@r.message(Wel.photo, F.photo)
+async def wel_photo(m: Message, state: FSMContext):
+    async with Session() as s, s.begin():
+        if not await can(s, m.from_user.id, "settings.edit"): return await m.answer("Access denied")
+        await put(s, "welcome_photo", m.photo[-1].file_id); await audit(s, m.from_user.id, "welcome.photo")
+    await state.clear(); await m.answer("Saved.", reply_markup=kb([[("👀 Preview", "awv")]]))
+@r.callback_query(F.data == "awv")
+async def awv(c: CallbackQuery):
+    await send_home(c.message, c.from_user.id, c.from_user.first_name or "friend"); await c.answer()
+@r.callback_query(F.data == "awr")
+async def awr(c: CallbackQuery):
+    if not await need(c, "settings.edit"): return
+    async with Session() as s, s.begin():
+        await s.execute(delete(Setting).where(Setting.key.in_(["welcome_text", "welcome_photo"]))); await audit(s, c.from_user.id, "welcome.reset")
+    await c.answer("Reset to default", show_alert=True)
+
+# ---- custom pages: new menu buttons the owner creates without code
+class PG(StatesGroup): title = State(); body = State(); photo = State()
+@r.callback_query(F.data.startswith("pg:"))
+async def pg(c: CallbackQuery):
+    async with Session() as s: x = await s.get(Page, int(c.data[3:]))
+    if not x or not x.active: return await c.answer("Not available", show_alert=True)
+    txt, mk_ = f"<b>{esc(x.title)}</b>\n\n{esc(x.body)}", kb([[("⬅️ Back", "home")]])
+    if x.photo_id: await c.message.answer_photo(x.photo_id, caption=txt[:1024], reply_markup=mk_)
+    else: await c.message.answer(txt, reply_markup=mk_)
+    await c.answer()
+@r.callback_query(F.data == "apg")
+async def apg(c: CallbackQuery):
+    if not await need(c, "pages.manage"): return
+    async with Session() as s: ps_ = (await s.scalars(select(Page).order_by(Page.id))).all()
+    await show(c, "🧩 <b>Custom pages</b>\nEach page becomes a button on the main menu: rules, winners, contacts, FAQ, anything.",
+               kb([[(f"{'✅' if x.active else '🚫'} {x.title}", f"apm:{x.id}")] for x in ps_] + [[("➕ New page", "apn")], [("⬅️ Back", "adm")]]))
+@r.callback_query(F.data == "apn")
+async def apn(c: CallbackQuery, state: FSMContext):
+    if not await need(c, "pages.manage"): return
+    await state.set_state(PG.title); await c.message.answer("Button title? Example: 📋 Tournament rules"); await c.answer()
+@r.message(PG.title, F.text)
+async def pg1(m: Message, state: FSMContext):
+    await state.update_data(title=m.text[:40]); await state.set_state(PG.body); await m.answer("Page text?")
+@r.message(PG.body, F.text)
+async def pg2(m: Message, state: FSMContext):
+    await state.update_data(body=m.text[:900]); await state.set_state(PG.photo); await m.answer("Send an image for the page, or - to skip.")
+@r.message(PG.photo, F.photo | F.text)
+async def pg3(m: Message, state: FSMContext):
+    if not m.photo and m.text != "-": return await m.answer("Send a photo, or -")
+    d = await state.get_data()
+    async with Session() as s, s.begin():
+        if not await can(s, m.from_user.id, "pages.manage"): return await m.answer("Access denied")
+        x = Page(title=d["title"], body=d["body"], photo_id=m.photo[-1].file_id if m.photo else None); s.add(x); await s.flush()
+        await audit(s, m.from_user.id, "page.create", x.id)
+    await state.clear(); await m.answer("Page added to the main menu.", reply_markup=kb([[("🧩 Custom pages", "apg")]]))
+@r.callback_query(F.data.startswith("apm:"))
+async def apm(c: CallbackQuery):
+    if not await need(c, "pages.manage"): return
+    async with Session() as s: x = await s.get(Page, int(c.data[4:]))
+    await show(c, f"<b>{esc(x.title)}</b> · {'visible' if x.active else 'hidden'}", kb([[("👁 Show/Hide", f"apt:{x.id}"), ("🗑 Delete", f"apd:{x.id}")], [("⬅️ Back", "apg")]]))
+@r.callback_query(F.data.startswith("apt:"))
+async def apt(c: CallbackQuery):
+    if not await need(c, "pages.manage"): return
+    async with Session() as s, s.begin():
+        x = await s.get(Page, int(c.data[4:])); x.active = not x.active; await audit(s, c.from_user.id, "page.toggle", x.id)
+    await apg(c)
+@r.callback_query(F.data.startswith("apd:"))
+async def apd(c: CallbackQuery):
+    if not await need(c, "pages.manage"): return
+    async with Session() as s, s.begin():
+        await s.execute(delete(Page).where(Page.id == int(c.data[4:]))); await audit(s, c.from_user.id, "page.delete", c.data[4:])
+    await c.answer("Deleted"); await apg(c)
