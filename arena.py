@@ -8,9 +8,9 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
-from sqlalchemy import select, update, func, or_
+from sqlalchemy import select, update, func, or_, and_
 from sqlalchemy.exc import IntegrityError
-from bot import bot, kb, show, esc, safe_send, need, Throttle
+from bot import bot, kb, show, esc, safe_send, need, Throttle, mark_valid, notify_valid
 from config import settings
 from db import Session, Player, Match, MPay, Evidence, Feature, Setting, User, UserPermission, now
 from perms import audit
@@ -61,7 +61,15 @@ async def uid_val(m: Message, state: FSMContext):
     t = m.text.strip()
     if not (t.isdigit() and 6 <= len(t) <= 14): return await m.answer("That does not look like a Free Fire UID. Send numbers only.")
     async with Session() as s, s.begin():
+        clash = await s.scalar(select(func.count()).select_from(Player).where(Player.ff_uid == t, Player.tg_id != m.from_user.id))
+        if clash:                                     # one Free Fire account can belong to one Telegram account only
+            await audit(s, m.from_user.id, "arena.uid_clash", t); ids = await ids_with(s, "arena.manage")
+            for i in ids: await safe_send(bot, i, text=f"⚠️ Fraud check: UID {t} was submitted by a second Telegram account ({m.from_user.id}).")
+            return await m.answer("That Free Fire ID is already registered to another account. Contact support if this is your ID.")
         p = await s.get(Player, m.from_user.id)
+        if p and p.ff_uid != t:
+            played = await s.scalar(select(func.count()).select_from(Match).where(or_(Match.a_id == m.from_user.id, Match.b_id == m.from_user.id)))
+            if played: return await m.answer("Your Free Fire ID is locked after your first match. Contact support to change it.")
         if p: p.ff_uid = t
         else: s.add(Player(tg_id=m.from_user.id, ff_uid=t))
         await audit(s, m.from_user.id, "arena.uid", m.from_user.id)
@@ -83,6 +91,25 @@ async def v1ok(c: CallbackQuery):
         p.adult_ok = True; await audit(s, c.from_user.id, "arena.adult_ok", c.from_user.id)
     await c.message.answer("✅ Noted. Now send the amount (or the match code) again."); await c.answer()
 ADULT = "Stake matches are for players aged 18 or older who may legally take part where they live. Tap below to confirm."
+MIN_AGE_H = 24
+async def stake_block(uid):
+    """Rules every stake player must meet: account age, saved payout account. Returns (text, markup) or None."""
+    async with Session() as s:
+        u = await s.get(User, uid); p = await s.get(Player, uid)
+    if not u or now() - u.created_at < timedelta(hours=MIN_AGE_H):
+        return f"For safety, stake matches open {MIN_AGE_H} hours after you first use GAMEHUB. Friendly matches are available now.", kb([[("⬅️ Arena", "v1")]])
+    if not p or not p.bank:
+        return "Save your payout account first, so the winner can be credited. Tap below.", kb([[("🏦 Payout account", "pb")]])
+    return None
+async def reused(uq, mid, uid):
+    """Evidence already used in another match is rejected and staff are alerted."""
+    if not uq: return False
+    async with Session() as s:
+        n = await s.scalar(select(func.count()).select_from(Evidence).where(Evidence.uq == uq, Evidence.match_id != mid))
+        if n: ids = await ids_with(s, "arena.manage")
+    if n:
+        for i in ids: await safe_send(bot, i, text=f"⚠️ Fraud check: user {uid} re-used an evidence file from another match (now in M-{mid}).")
+    return bool(n)
 async def need_uid(c):
     async with Session() as s: p = await s.get(Player, c.from_user.id)
     if not p: await c.answer("Set your Free Fire ID first.", show_alert=True)
@@ -112,6 +139,9 @@ async def nm_stake(m: Message, state: FSMContext):
     v = int(m.text)
     async with Session() as s: cf = await cfg(s); p = await s.get(Player, m.from_user.id)
     if v and not (cf["stake_min"] <= v <= cf["stake_max"]): return await m.answer(f"Stake must be {n_(cf['stake_min'])} to {n_(cf['stake_max'])}, or 0.")
+    if v:
+        why = await stake_block(m.from_user.id)
+        if why: return await m.answer(why[0], reply_markup=why[1])
     if v and not p.adult_ok: return await m.answer(ADULT, reply_markup=kb([[("✅ I am 18+", "v1ok")]]))
     await make_match(m, state, v)
 async def make_match(m: Message, state: FSMContext, stake: int):
@@ -137,6 +167,9 @@ async def jm_code(m: Message, state: FSMContext):
         x = (await s.scalars(select(Match).where(Match.code == code))).first()
         if not x: return await m.answer("No match with that code. Check it and try again.")
         if x.a_id == m.from_user.id: return await m.answer("That is your own match. Send the code to your opponent.")
+        if x.stake:
+            why = await stake_block(m.from_user.id)
+            if why: return await m.answer(why[0], reply_markup=why[1])
         if x.stake and not p.adult_ok: return await m.answer(f"This match has a {n_(x.stake)} stake. " + ADULT, reply_markup=kb([[("✅ I am 18+", "v1ok")]]))
         r = await s.execute(update(Match).where(Match.id == x.id, Match.status == "OPEN", Match.b_id.is_(None)).values(b_id=m.from_user.id, b_uid=p.ff_uid, status="CONFIRMING"))
         if r.rowcount != 1: return await m.answer("That match is no longer open.")
@@ -296,7 +329,9 @@ async def sc2(c: CallbackQuery):
         if n == 2:
             r2 = await s.execute(update(Match).where(Match.id == mid, Match.status == "AWAITING_STAKES").values(status="LIVE")); live = r2.rowcount == 1
         m = await s.get(Match, mid); await audit(s, c.from_user.id, "arena.stake_confirm", mid, {"user": uid})
+        aff = await mark_valid(s, uid, "1v1")
     await safe_send(bot, uid, text=f"✅ Your stake for {tag(m)} is confirmed.", reply_markup=kb([back_btn(mid)]))
+    if aff: await notify_valid(aff)
     if live:
         for u in (m.a_id, m.b_id): await safe_send(bot, u, text=f"🔥 <b>{tag(m)} is LIVE.</b> Both stakes are in. Play, then report the result.", reply_markup=kb([back_btn(mid)]))
     await c.message.answer("Confirmed."); await c.answer()
@@ -326,14 +361,15 @@ async def vw(c: CallbackQuery, state: FSMContext):
     await apply_claim(c.from_user.id, mid, claim); await c.answer()
     t, mk = await render(mid, c.from_user.id); await show(c, t, mk)
 def media(m: Message):
-    if m.photo: return m.photo[-1].file_id, "photo"
-    if m.video: return m.video.file_id, "video"
-    if m.document: return m.document.file_id, "document"
-    return None, None
+    if m.photo: return m.photo[-1].file_id, "photo", m.photo[-1].file_unique_id
+    if m.video: return m.video.file_id, "video", m.video.file_unique_id
+    if m.document: return m.document.file_id, "document", m.document.file_unique_id
+    return None, None, None
 @ar.message(EV.proof, F.photo | F.video | F.document)
 async def ev_proof(m: Message, state: FSMContext):
-    d = await state.get_data(); fid, kind = media(m)
-    async with Session() as s, s.begin(): s.add(Evidence(match_id=d["mid"], user_id=m.from_user.id, file_id=fid, kind=kind))
+    d = await state.get_data(); fid, kind, uq = media(m)
+    if await reused(uq, d["mid"], m.from_user.id): return await m.answer("This file was already used in another match. Send a fresh screenshot or recording.")
+    async with Session() as s, s.begin(): s.add(Evidence(match_id=d["mid"], user_id=m.from_user.id, file_id=fid, kind=kind, uq=uq))
     await state.clear(); await apply_claim(m.from_user.id, d["mid"], d["claim"])
     t, mk = await render(d["mid"], m.from_user.id); await m.answer(t, reply_markup=mk)
 @ar.callback_query(F.data.startswith("ve:"))
@@ -341,11 +377,12 @@ async def ve(c: CallbackQuery, state: FSMContext):
     await state.update_data(mid=int(c.data[3:])); await state.set_state(EV.extra); await c.message.answer("Send a screenshot or screen recording."); await c.answer()
 @ar.message(EV.extra, F.photo | F.video | F.document)
 async def ev_extra(m: Message, state: FSMContext):
-    d = await state.get_data(); fid, kind = media(m)
+    d = await state.get_data(); fid, kind, uq = media(m)
+    if await reused(uq, d["mid"], m.from_user.id): return await m.answer("This file was already used in another match. Send a fresh screenshot or recording.")
     async with Session() as s, s.begin():
         x = await s.get(Match, d["mid"])
         if not x or side(x, m.from_user.id) is None: return
-        s.add(Evidence(match_id=d["mid"], user_id=m.from_user.id, file_id=fid, kind=kind))
+        s.add(Evidence(match_id=d["mid"], user_id=m.from_user.id, file_id=fid, kind=kind, uq=uq))
     await state.clear(); await m.answer("📎 Proof saved.", reply_markup=kb([back_btn(d["mid"])]))
 
 async def finish(s, m, win_id):
@@ -441,7 +478,11 @@ async def vhm(c: CallbackQuery):
 @ar.callback_query(F.data.startswith("vv:"))
 async def vv(c: CallbackQuery):
     if not await need(c, "arena.manage"): return
-    mid = int(c.data[3:]); _, t = await summary(mid)
+    mid = int(c.data[3:]); m_, t = await summary(mid)
+    async with Session() as s:
+        pair = await s.scalar(select(func.count()).select_from(Match).where(Match.status == "COMPLETED", Match.created_at > now() - timedelta(days=7),
+            or_(and_(Match.a_id == m_.a_id, Match.b_id == m_.b_id), and_(Match.a_id == m_.b_id, Match.b_id == m_.a_id))))
+    if pair >= 2: t += f"\n\n⚠️ These two players already have {pair} verified matches together this week. Check for collusion."
     await c.message.answer(t + "\n\nVerify only if the evidence supports the agreed result.", reply_markup=kb([[("✅ Verify winner", f"vk:{mid}")], [("⚖️ Send to dispute", f"vs:{mid}")]]))
     await send_evidence(c.from_user.id, mid); await c.answer()
 @ar.callback_query(F.data.startswith("vk:"))

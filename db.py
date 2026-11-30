@@ -17,6 +17,7 @@ class User(Base):
     role: Mapped[str] = mapped_column(String(12), default="customer")   # customer | moderator
     status: Mapped[str] = mapped_column(String(12), default="active")   # active | suspended | blocked
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    last_seen: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 class UserPermission(Base):
     __tablename__ = "user_permissions"
@@ -94,6 +95,9 @@ class Tournament(Base):
     status: Mapped[str] = mapped_column(String(10), default="open")   # open | closed
     fee: Mapped[int] = mapped_column(Integer, default=0)               # entry fee in Naira, 0 = free
     cost: Mapped[int] = mapped_column(Integer, default=0)              # event cost to the owner
+    prize_paid: Mapped[int] = mapped_column(Integer, default=0)        # prize money actually paid to winners
+    settled: Mapped[bool] = mapped_column(Boolean, default=False)      # only settled tournaments count towards profit
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     prize: Mapped[str | None] = mapped_column(Text)
     flyer_id: Mapped[str | None] = mapped_column(String(300))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
@@ -186,7 +190,34 @@ class Evidence(Base):
     user_id: Mapped[int] = mapped_column(BigInteger)
     file_id: Mapped[str] = mapped_column(String(300))
     kind: Mapped[str] = mapped_column(String(10))
+    uq: Mapped[str | None] = mapped_column(String(80))                # Telegram's unique file id, to catch reused evidence
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class Affiliate(Base):
+    __tablename__ = "affiliates"
+    tg_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    code: Mapped[str] = mapped_column(String(16), unique=True)
+    status: Mapped[str] = mapped_column(String(10), default="pending")   # pending | approved | suspended
+    approved_by: Mapped[int | None] = mapped_column(BigInteger)
+    last_milestone: Mapped[int] = mapped_column(Integer, default=0)      # highest milestone already congratulated
+    nudged: Mapped[int] = mapped_column(Integer, default=0)              # milestone already nudged about
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class AffPayout(Base):
+    __tablename__ = "affiliate_payouts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    affiliate_id: Mapped[int] = mapped_column(BigInteger)
+    amount: Mapped[int] = mapped_column(Integer)
+    by: Mapped[int | None] = mapped_column(BigInteger)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class Referral(Base):
+    __tablename__ = "referrals"
+    user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)    # one referrer per user, ever
+    affiliate_id: Mapped[int] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    valid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))   # first CONFIRMED payment
+    valid_via: Mapped[str | None] = mapped_column(String(12))
 
 class Audit(Base):
     __tablename__ = "audit_logs"
@@ -199,12 +230,12 @@ class Audit(Base):
 
 _u = urlsplit(settings.database_url)
 _ssl = "sslmode=require" in _u.query or any(h in _u.netloc for h in ("neon.tech", "supabase", "aivencloud"))
-engine = create_async_engine(urlunsplit(_u._replace(query="")), pool_pre_ping=True, pool_size=5,
+engine = create_async_engine(urlunsplit(_u._replace(query="")), pool_pre_ping=True, pool_size=10, max_overflow=10, pool_recycle=300,
     connect_args={"ssl": True, "statement_cache_size": 0} if _ssl else {})   # works with Neon/Supabase free databases
 Session = async_sessionmaker(engine, expire_on_commit=False)
 
 FEATURES = [("favourites","Favourites"),("featured","Featured products"),("new_arrivals","New arrivals"),
-            ("support","Customer support"),("tournaments","Tournaments"),("arena_1v1","1v1 challenges"),("creator_promo","Creator promotions (coming soon)")]
+            ("support","Customer support"),("tournaments","Tournaments"),("arena_1v1","1v1 challenges"),("creator_promo","Creator promotions (coming soon)"),("affiliate","Affiliate program")]
 
 async def init_db():
     async with engine.begin() as c:
@@ -221,6 +252,17 @@ async def init_db():
                   "ALTER TABLE tournament_entries ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT now()",
                   "CREATE UNIQUE INDEX IF NOT EXISTS ix_tentry_payref ON tournament_entries(pay_ref)",
                   "ALTER TABLE categories ADD COLUMN IF NOT EXISTS ranges VARCHAR(80)",
+                  "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ",
+                  "ALTER TABLE affiliates ADD COLUMN IF NOT EXISTS last_milestone INTEGER DEFAULT 0",
+                  "ALTER TABLE affiliates ADD COLUMN IF NOT EXISTS nudged INTEGER DEFAULT 0",
+                  "ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS prize_paid INTEGER DEFAULT 0",
+                  "ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS settled BOOLEAN DEFAULT FALSE",
+                  "ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS settled_at TIMESTAMPTZ",
+                  "ALTER TABLE evidence ADD COLUMN IF NOT EXISTS uq VARCHAR(80)",
+                  "CREATE INDEX IF NOT EXISTS ix_users_seen ON users(last_seen)",
+                  "CREATE INDEX IF NOT EXISTS ix_users_created ON users(created_at)",
+                  "CREATE INDEX IF NOT EXISTS ix_referrals_aff ON referrals(affiliate_id)",
+                  "CREATE INDEX IF NOT EXISTS ix_evidence_uq ON evidence(uq)",
                   "CREATE INDEX IF NOT EXISTS ix_orders_status ON orders(status)",
                   "CREATE INDEX IF NOT EXISTS ix_orders_user ON orders(user_id)",
                   "CREATE INDEX IF NOT EXISTS ix_matches_status ON matches(status)",
@@ -249,6 +291,10 @@ async def init_db():
         await c.execute(text("DROP TRIGGER IF EXISTS audit_ro ON audit_logs"))
         await c.execute(text("""CREATE TRIGGER audit_ro BEFORE UPDATE OR DELETE ON audit_logs
           FOR EACH ROW EXECUTE FUNCTION audit_block()"""))
+    try:
+        async with engine.begin() as c2:
+            await c2.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_player_uid ON players(ff_uid)"))   # one Free Fire UID = one account
+    except Exception: pass          # old duplicates exist: new ones are still blocked in code
     async with Session() as s, s.begin():
         for k, l in FEATURES:
             if not await s.get(Feature, k):

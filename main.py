@@ -13,6 +13,9 @@ from services import move, safe_send
 
 logging.basicConfig(level=logging.INFO)
 last_remind = 0.0
+SEM = asyncio.Semaphore(100)                      # at most 100 updates processed at the same moment
+LOCKS = [asyncio.Lock() for _ in range(256)]    # one user's taps are handled in order, never in parallel
+TASKS = set()
 SEEN = collections.OrderedDict()      # recent update ids, so a Telegram retry is never processed twice
 
 async def remind():
@@ -46,7 +49,7 @@ async def housekeeping():
                 for o in (await s.scalars(select(Order).where(Order.status == "AWAITING_PAYMENT", Order.created_at < now() - timedelta(hours=24)))).all():
                     if await move(s, o.id, "AWAITING_PAYMENT", "EXPIRED"): await restore_stock(s, o)
                 await s.execute(delete(TEntry).where(TEntry.status == "pending", TEntry.created_at < now() - timedelta(hours=3)))
-            await arena.sweep(); await remind(); await daily_backup()
+            await arena.sweep(); await remind(); await daily_backup(); await extras.affiliate_job()
         except Exception: logging.exception("housekeeping")
         await asyncio.sleep(600)
 
@@ -60,6 +63,15 @@ async def lifespan(app):
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
+async def handle(upd):
+    try:
+        ev = getattr(upd, upd.event_type, None); uid = getattr(getattr(ev, "from_user", None), "id", 0) or 0
+    except Exception: uid = 0
+    async with LOCKS[uid % 256]:
+        async with SEM:
+            try: await dp.feed_update(bot, upd)
+            except Exception: logging.exception("update failed")
+
 @app.post("/webhook")
 async def webhook(req: Request, x_telegram_bot_api_secret_token: str | None = Header(None)):
     if not hmac.compare_digest(x_telegram_bot_api_secret_token or "", settings.webhook_secret):
@@ -68,7 +80,7 @@ async def webhook(req: Request, x_telegram_bot_api_secret_token: str | None = He
     if upd.update_id in SEEN: return {"ok": True}
     SEEN[upd.update_id] = 1
     if len(SEEN) > 3000: SEEN.popitem(last=False)
-    await dp.feed_update(bot, upd)
+    t = asyncio.create_task(handle(upd)); TASKS.add(t); t.add_done_callback(TASKS.discard)   # answer Telegram at once, work in the background
     return {"ok": True}
 
 @app.get("/health")

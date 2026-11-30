@@ -1,8 +1,9 @@
 import asyncio, html, time
+from datetime import timedelta
 from aiogram import Bot, Dispatcher, Router, F, BaseMiddleware
 from aiogram.client.default import DefaultBotProperties
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import CommandStart, Command
+from aiogram.filters import CommandStart, Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -21,37 +22,72 @@ bot = Bot(settings.bot_token, default=DefaultBotProperties(parse_mode="HTML"))
 dp = Dispatcher(storage=RedisStorage.from_url(settings.redis_url) if settings.redis_url else MemoryStorage())
 r = Router(); dp.include_router(r)
 esc = html.escape
-kb = lambda rows: M(inline_keyboard=[[B(text=t, callback_data=d) for t, d in row] for row in rows])
+def kb(rows):
+    rows = [row for row in rows if row]
+    labels = [t for row in rows for t, _ in row]; cbs = [d for row in rows for _, d in row]
+    if len(labels) >= 2 and not any(t.startswith("⬅️") for t in labels) and "home" not in cbs and "adm" not in cbs:
+        rows = rows + [[("🏠 Home", "home")]]          # every menu always has a way back
+    return M(inline_keyboard=[[B(text=t, callback_data=d) for t, d in row] for row in rows])
 money = lambda n, c: f"₦{n:,}" if c == "NGN" else f"{n} ★"
 HOME = [[("🛍 Marketplace","mk"),("⭐ Featured","feat")],[("🆕 New arrivals","new"),("📦 My orders","my")],
         [("❤️ Favourites","favs"),("💬 Support","sup")],[("📜 Terms","terms")]]
 
-class Throttle(BaseMiddleware):          # rate limit + block check
-    last: dict = {}
+MAINT = [None, 0.0]       # cached maintenance flag
+_C = {}
+async def cached(key, ttl, fn):
+    """Tiny in-memory cache so thousands of users do not each hit the database for the same menu data."""
+    v = _C.get(key)
+    if v and time.monotonic() - v[0] < ttl: return v[1]
+    val = await fn(); _C[key] = (time.monotonic(), val); return val
+async def touch(uid):
+    try:
+        async with Session() as s, s.begin(): await s.execute(update(User).where(User.tg_id == uid).values(last_seen=now()))
+    except Exception: logging.exception("last_seen")
+class Throttle(BaseMiddleware):          # rate limit, repeated-tap guard, block check, last-seen
+    last: dict = {}; taps: dict = {}; cache: dict = {}; seen: dict = {}
     async def __call__(self, h, ev, data):
         u = data.get("event_from_user")
-        if u:
-            t = time.monotonic()
-            if t - self.last.get(u.id, 0) < 0.4: return
-            self.last[u.id] = t
-            if len(self.last) > 5000: self.last.clear()      # keep memory small under heavy traffic
+        if not u: return await h(ev, data)
+        t = time.monotonic()
+        if t - self.last.get(u.id, 0) < 0.4: return
+        self.last[u.id] = t
+        key = (u.id, ev.data if isinstance(ev, CallbackQuery) else getattr(ev, "text", None))
+        if key[1] is not None:
+            if t - self.taps.get(key, 0) < 2.5:           # same button or text again (slow network): do nothing twice
+                if isinstance(ev, CallbackQuery):
+                    try: await ev.answer()
+                    except Exception: pass
+                return
+            self.taps[key] = t
+        if len(self.last) > 5000: self.last.clear()
+        if len(self.taps) > 8000: self.taps.clear()
+        c = self.cache.get(u.id)
+        if c is None or t - c[2] > 60:                    # database is checked at most once a minute per user
+            new = False
             async with Session() as s, s.begin():
                 row = await s.get(User, u.id)
                 if row is None:
-                    s.add(User(tg_id=u.id, name=u.full_name, username=u.username))
+                    row = User(tg_id=u.id, name=u.full_name, username=u.username, last_seen=now()); s.add(row); new = True
                     await audit(s, u.id, "user.new", u.id)
-                    if not is_owner(u.id): await safe_send(bot, settings.owner_id, text=f"New customer: {esc(u.full_name)} (<code>{u.id}</code>)")
-                elif row.status in ("blocked", "suspended") and not is_owner(u.id):
-                    if row.status == "suspended":
-                        if isinstance(ev, CallbackQuery): await ev.answer("Your account is suspended.", show_alert=True)
-                        else: await ev.answer("Your account is suspended. Contact the administrator.")
-                    return
-                mt = await s.get(Setting, "maintenance")
-                if mt and mt.value == "1" and not is_owner(u.id) and (row is None or row.role != "moderator"):
-                    if isinstance(ev, CallbackQuery): await ev.answer("GAMEHUB is under maintenance. Back soon.", show_alert=True)
-                    else: await ev.answer("GAMEHUB is under maintenance. Back soon.")
-                    return
+            c = (row.status, row.role, t); self.cache[u.id] = c
+            if new and not is_owner(u.id): await safe_send(bot, settings.owner_id, text=f"New customer: {esc(u.full_name)} (<code>{u.id}</code>)")
+        status, role = c[0], c[1]
+        if status in ("blocked", "suspended") and not is_owner(u.id):
+            if status == "suspended":
+                if isinstance(ev, CallbackQuery): await ev.answer("Your account is suspended.", show_alert=True)
+                else: await ev.answer("Your account is suspended. Contact the administrator.")
+            return
+        if t - MAINT[1] > 15 or MAINT[1] == 0.0:
+            async with Session() as s: mt = await s.get(Setting, "maintenance")
+            MAINT[0], MAINT[1] = (mt.value if mt else "0"), t
+        if MAINT[0] == "1" and not is_owner(u.id) and role != "moderator":
+            if isinstance(ev, CallbackQuery): await ev.answer("GAMEHUB is under maintenance. Back soon.", show_alert=True)
+            else: await ev.answer("GAMEHUB is under maintenance. Back soon.")
+            return
+        if t - self.seen.get(u.id, 0) > 300:
+            self.seen[u.id] = t; asyncio.create_task(touch(u.id))    # background write: never slows the user
         return await h(ev, data)
+
 r.message.middleware(Throttle()); r.callback_query.middleware(Throttle())
 
 async def show(ev, text, markup=None):
@@ -62,10 +98,15 @@ async def show(ev, text, markup=None):
     except TelegramBadRequest: await m.answer(text, reply_markup=markup)
     if isinstance(ev, CallbackQuery): await ev.answer()
 
+async def _features():
+    async with Session() as s: return {f.key: f.enabled for f in (await s.scalars(select(Feature))).all()}
+async def _pages():
+    async with Session() as s: return (await s.scalars(select(Page).where(Page.active).order_by(Page.sort, Page.id))).all()
+async def _cats():
+    async with Session() as s: return (await s.scalars(select(Category).where(Category.active).order_by(Category.id))).all()
 async def home_kb(uid):
-    async with Session() as s:
-        p = await perms_of(s, uid)
-        on = {f.key: f.enabled for f in (await s.scalars(select(Feature))).all()}
+    async with Session() as s: p = await perms_of(s, uid)
+    on = await cached("features", 10, _features)
     items = [("🛍 Shop", "mk")]
     if on.get("tournaments"): items.append(("🏆 Tournaments", "tour"))
     if on.get("arena_1v1"): items.append(("⚔️ 1v1 Arena", "v1"))
@@ -91,8 +132,10 @@ async def send_home(m, uid, name):
     await m.answer(text, reply_markup=mk)
 
 @r.message(CommandStart())
-async def start(m: Message, state: FSMContext):
-    await state.clear(); await send_home(m, m.from_user.id, m.from_user.first_name or "friend")
+async def start(m: Message, state: FSMContext, command: CommandObject):
+    await state.clear()
+    if command.args and command.args.startswith("ref_"): await track_referral(m.from_user.id, command.args[4:])
+    await send_home(m, m.from_user.id, m.from_user.first_name or "friend")
 @r.callback_query(F.data == "home")
 async def home(c: CallbackQuery, state: FSMContext):
     await state.clear(); await send_home(c.message, c.from_user.id, c.from_user.first_name or "friend"); await c.answer()
@@ -103,11 +146,9 @@ async def terms(c: CallbackQuery):
     await show(c, t.value if t else "Terms are not set yet.", kb([[("⬅️ Back","home")]]))
 @r.callback_query(F.data == "mk")
 async def mk(c: CallbackQuery):
-    async with Session() as s:
-        cats = (await s.scalars(select(Category).where(Category.active))).all()
-        on = {f.key: f.enabled for f in (await s.scalars(select(Feature))).all()}
-    items = [(x.name, f"c:{x.id}") for x in cats]
-    rows = [items[i:i + 2] for i in range(0, len(items), 2)]
+    cats = await cached("cats", 10, _cats); on = await cached("features", 10, _features)
+    items = [(x.name, f"c:{x.id}") for x in cats]; per = 3 if len(items) > 6 else 2
+    rows = [items[i:i + per] for i in range(0, len(items), per)]
     sub = [b for b in [("⭐ Featured", "feat") if on.get("featured") else None, ("🆕 New", "new") if on.get("new_arrivals") else None,
                        ("❤️ Saved", "favs") if on.get("favourites") else None] if b]
     if sub: rows.append(sub)
@@ -189,18 +230,21 @@ async def fv(c: CallbackQuery):
 class Pay(StatesGroup): ref = State(); receipt = State()
 @r.callback_query(F.data.startswith("buy:"))
 async def buy(c: CallbackQuery):
+    fresh = False
     async with Session() as s, s.begin():
         p = await s.get(Product, int(c.data[4:]))
         if not p or p.status != "published": return await c.answer("Not available", show_alert=True)
         cur = "NGN" if p.method == "bank" else "XTR"
-        if p.stock is not None:      # reserve one unit atomically so two buyers cannot get the same item
-            got = await s.execute(update(Product).where(Product.id == p.id, Product.stock > 0).values(stock=Product.stock - 1))
-            if got.rowcount != 1: return await c.answer("Sorry, this item just sold out.", show_alert=True)
-        o = Order(user_id=c.from_user.id, product_id=p.id, product_name=p.name, amount=p.price, cost=p.cost, currency=cur)
-        s.add(o); await s.flush(); o.ref = f"GH-{now().year}-{o.id:06d}"
-        await audit(s, c.from_user.id, "order.create", o.ref)
+        o = (await s.scalars(select(Order).where(Order.user_id == c.from_user.id, Order.product_id == p.id, Order.status == "AWAITING_PAYMENT"))).first()
+        if o is None:                # a repeated tap reuses the open order instead of making another one
+            if p.stock is not None:      # reserve one unit atomically so two buyers cannot get the same item
+                got = await s.execute(update(Product).where(Product.id == p.id, Product.stock > 0).values(stock=Product.stock - 1))
+                if got.rowcount != 1: return await c.answer("Sorry, this item just sold out.", show_alert=True)
+            o = Order(user_id=c.from_user.id, product_id=p.id, product_name=p.name, amount=p.price, cost=p.cost, currency=cur)
+            s.add(o); await s.flush(); o.ref = f"GH-{now().year}-{o.id:06d}"; fresh = True
+            await audit(s, c.from_user.id, "order.create", o.ref)
         bank = await s.get(Setting, "bank")
-    await safe_send(bot, settings.owner_id, text=f"🆕 New order <b>{o.ref}</b>\n{esc(o.product_name)} · {money(o.amount,cur)}\n{esc(c.from_user.full_name)}")
+    if fresh: await safe_send(bot, settings.owner_id, text=f"🆕 New order <b>{o.ref}</b>\n{esc(o.product_name)} · {money(o.amount,cur)}\n{esc(c.from_user.full_name)}")
     if cur == "XTR":
         await bot.send_invoice(c.from_user.id, title=p.name[:32], description=f"Order {o.ref}", payload=o.ref, currency="XTR",
                                prices=[LabeledPrice(label=p.name[:32], amount=o.amount)], provider_token="")
@@ -225,12 +269,15 @@ async def pre(q: PreCheckoutQuery):
 async def stars_paid(m: Message):
     sp = m.successful_payment
     if sp.invoice_payload.startswith("T-"): return await tourn_paid(m, sp)
+    aff = None
     async with Session() as s, s.begin():                     # Telegram itself verified this payment
         o = (await s.scalars(select(Order).where(Order.ref == sp.invoice_payload))).first()
         if not o or sp.total_amount != o.amount: return
         if await move(s, o.id, "AWAITING_PAYMENT", "PAYMENT_CONFIRMED", pay_ref=sp.telegram_payment_charge_id, reviewed_by=0):
             await audit(s, 0, "stars.confirmed", o.ref); await deliver(bot, s, o)
+            aff = await mark_valid(s, o.user_id, "shop")
     await m.answer("Payment received. Thank you.")
+    if aff: await notify_valid(aff)
 @r.callback_query(F.data.startswith("paid:"))
 async def paid(c: CallbackQuery, state: FSMContext):
     await state.update_data(oid=int(c.data[5:])); await state.set_state(Pay.ref)
@@ -334,15 +381,18 @@ async def ac(c: CallbackQuery):                                  # fresh confirm
 @r.callback_query(F.data.startswith("ac2:"))
 async def ac2(c: CallbackQuery):
     if not await need(c, "payments.confirm"): return
+    aff = None
     try:
         async with Session() as s, s.begin():
             o = await s.get(Order, int(c.data[4:]))
             if not await move(s, o.id, "UNDER_REVIEW", "PAYMENT_CONFIRMED", reviewed_by=c.from_user.id): return await c.answer("Already handled", show_alert=True)
             await audit(s, c.from_user.id, "payment.confirm", o.ref)
             await s.refresh(o); await deliver(bot, s, o)
+            aff = await mark_valid(s, o.user_id, "shop")
     except Exception as e:
         return await c.message.answer(f"Delivery failed, nothing was marked delivered. Try again. ({esc(str(e))[:100]})")
     await safe_send(bot, o.user_id, text=f"✅ Payment for {o.ref} confirmed.")
+    if aff: await notify_valid(aff)
     await c.message.answer(f"{o.ref} confirmed and delivered."); await c.answer()
 @r.callback_query(F.data.startswith("ax:"))
 async def ax(c: CallbackQuery):
@@ -448,7 +498,7 @@ class Cat(StatesGroup): name = State()
 async def acat(c: CallbackQuery):
     if not await need(c, "categories.manage"): return
     async with Session() as s: cs = (await s.scalars(select(Category))).all()
-    await show(c, "Categories (tap to show/hide)", kb([[(("✅ " if x.active else "🚫 ") + x.name, f"cm:{x.id}")] for x in cs] + [[("➕ Add category","cadd")]]))
+    await show(c, "Categories (tap to show/hide)", kb([[(("✅ " if x.active else "🚫 ") + x.name, f"cm:{x.id}")] for x in cs] + [[("➕ Add category","cadd"), ("⚡ Prime 0–8", "cprime")]]))
 @r.callback_query(F.data.startswith("ct:"))
 async def ct(c: CallbackQuery):
     if not await need(c, "categories.manage"): return
@@ -570,6 +620,7 @@ async def amaint(c: CallbackQuery):
         else: s.add(Setting(key="maintenance", value="1")); row = None
         on = (row.value == "1") if row else True
         await audit(s, c.from_user.id, "maintenance", detail={"on": on})
+    MAINT[1] = 0.0
     await c.answer("Maintenance ON" if on else "Maintenance OFF", show_alert=True)
 
 class Edit(StatesGroup): val = State()
@@ -593,14 +644,14 @@ async def pe_val(m: Message, state: FSMContext):
 # ================= v2: admin panel, tournaments, category/product delete, overview, broadcast =================
 GROUPS = [("📦 Store", "ag:store", {"products.view", "products.create", "categories.manage"}), ("🏆 Events", "ag:events", {"tournaments.manage"}),
           ("⚔️ 1v1", "ag:arena", {"arena.manage"}), ("👥 People", "ag:people", {"moderators.manage", "announcements.send", "users.manage"}),
-          ("📊 Reports", "ag:reports", {"analytics.view", "audit.view"}),
+          ("📊 Reports", "ag:reports", {"analytics.view", "audit.view"}), ("🤝 Affiliates", "aaf", {"affiliate.manage"}),
           ("⚙️ Settings", "ag:settings", {"settings.edit", "bank.edit", "pages.manage", "features.toggle", "backup.manage", "stakes.settings", "partner.manage"})]
 SUB = {"store": ("📦 Store", [("📦 Products", "aprod", "products.view"), ("➕ New product", "anew", "products.create"), ("🗂 Categories", "acat", "categories.manage")]),
        "events": ("🏆 Events", [("🏆 Tournaments", "atour", "tournaments.manage")]),
        "arena": ("⚔️ 1v1", [("🔎 Verification", "vvl", "arena.manage"), ("📎 Evidence", "veq", "arena.manage"), ("⚖️ Disputes", "vq", "arena.manage"),
                             ("📜 Match history", "vhl", "arena.manage"), ("💸 Payouts & refunds", "pol", "arena.manage")]),
        "people": ("👥 People", [("👮 Moderators", "amod", "moderators.manage"), ("🚫 Users", "aus", "users.manage"), ("📣 Broadcast", "abc", "announcements.send")]),
-       "reports": ("📊 Reports", [("💰 Sales & profit", "rpt", "analytics.view"), ("🧾 Expenses", "aexp", "analytics.view"), ("📊 Overview", "aover", "analytics.view"), ("🧾 Audit log", "aaud", "audit.view")]),
+       "reports": ("📊 Reports", [("📈 Analytics", "ana", "analytics.view"), ("💰 Sales & profit", "rpt", "analytics.view"), ("🧾 Expenses", "aexp", "analytics.view"), ("📊 Overview", "aover", "analytics.view"), ("🧾 Audit log", "aaud", "audit.view")]),
        "settings": ("⚙️ Settings", [("🏦 Bank details", "abank", "bank.edit"), ("📜 Terms", "aterms", "bank.edit"), ("👋 Welcome", "awel", "settings.edit"),
                                     ("🛠 Maintenance", "amaint", "settings.edit"), ("🧩 Custom pages", "apg", "pages.manage"), ("🎚 Features", "afeat", "features.toggle"),
                                     ("⚔️ 1v1 money", "asm", "stakes.settings"), ("🤝 Partner split", "apsplit", "partner.manage"), ("💾 Backup", "abk", "backup.manage")])}
@@ -618,18 +669,23 @@ async def admin_kb(p):
     rows += [g[i:i + 2] for i in range(0, len(g), 2)]
     rows.append([("⬅️ Main menu", "home")])
     return kb(rows)
+async def admin_text(uid):
+    if not is_owner(uid): return "<b>⚙️ Admin</b>"
+    from extras import pnums               # late import: extras itself imports this module
+    async with Session() as s: _, _, _, _, _, _, mine = await pnums(s)
+    return f"<b>⚙️ Admin</b>\n💰 Your balance: <b>₦{mine:,}</b>"
 @r.message(Command("admin"))
 async def admin(m: Message, state: FSMContext):
     await state.clear()
     async with Session() as s: p = await perms_of(s, m.from_user.id)
     if not p: return await m.answer("Access denied.")
-    await m.answer("<b>⚙️ Admin</b>", reply_markup=await admin_kb(p))
+    await m.answer(await admin_text(m.from_user.id), reply_markup=await admin_kb(p))
 @r.callback_query(F.data == "adm")
 async def adm(c: CallbackQuery, state: FSMContext):
     await state.clear()
     async with Session() as s: p = await perms_of(s, c.from_user.id)
     if not p: return await c.answer("Access denied", show_alert=True)
-    await show(c, "<b>⚙️ Admin</b>", await admin_kb(p))
+    await show(c, await admin_text(c.from_user.id), await admin_kb(p))
 @r.callback_query(F.data.startswith("ag:"))
 async def ag(c: CallbackQuery):
     async with Session() as s: p = await perms_of(s, c.from_user.id)
@@ -703,7 +759,7 @@ async def aover(c: CallbackQuery):
 
 # ---- broadcast
 class Bc(StatesGroup): text = State()
-@r.callback_query(F.data == "abc")
+@r.callback_query(F.data == "abcm")
 async def abc(c: CallbackQuery, state: FSMContext):
     if not await need(c, "announcements.send"): return
     await state.set_state(Bc.text); await c.message.answer("Type the announcement. It goes to every active customer."); await c.answer()
@@ -730,8 +786,10 @@ async def tour(c: CallbackQuery):
     async with Session() as s:
         if not await feature_on(s, "tournaments"): return await c.answer("Tournaments are not available yet.", show_alert=True)
         ts = (await s.scalars(select(Tournament).where(Tournament.status == "open").order_by(Tournament.id.desc()))).all()
+        cnt = dict((await s.execute(select(TEntry.tournament_id, func.count()).group_by(TEntry.tournament_id))).all())
+    lab = lambda t: f"{t.name} · " + ("FULL" if cnt.get(t.id, 0) >= t.slots else f"{t.slots - cnt.get(t.id, 0)} left")
     await show(c, "🏆 <b>Tournaments</b>" if ts else "No tournaments right now. Check back soon.",
-               kb([[(t.name, f"tv:{t.id}")] for t in ts] + [[("📋 My registrations", "tmy"), ("🏅 Leaderboard", "tlb")], [("⬅️ Back", "home")]]))
+               kb([[(lab(t), f"tv:{t.id}")] for t in ts] + [[("📋 My registrations", "tmy"), ("🏅 Leaderboard", "tlb")], [("⬅️ Back", "home")]]))
 async def view(c, text, mk, photo=None):
     m = c.message
     try:
@@ -746,17 +804,21 @@ async def view(c, text, mk, photo=None):
 @r.callback_query(F.data.startswith(("tv:", "tj:", "tl:")))      # all three prefixes are 3 characters
 async def tv(c: CallbackQuery):
     act, tid, uid = c.data[:2], int(c.data[3:]), c.from_user.id
+    others = []
     async with Session() as s, s.begin():
-        t = await s.get(Tournament, tid)
+        t = await s.get(Tournament, tid, with_for_update=True)    # locks this tournament so simultaneous joins can never overfill it
         if not t or t.status != "open": return await c.answer("This tournament is closed.", show_alert=True)
         n = await s.scalar(select(func.count()).select_from(TEntry).where(TEntry.tournament_id == tid))
         e = await s.get(TEntry, (tid, uid))
-        if act == "tj" and not e:
-            if n >= t.slots: return await c.answer("Sorry, it is full.", show_alert=True)
+        if act == "tj" and not e and n < t.slots:
             e = TEntry(tournament_id=tid, user_id=uid, status="pending" if t.fee > 0 else "confirmed", amount=t.fee); s.add(e); n += 1
         elif act == "tl" and e and (e.status == "pending" or (e.status == "confirmed" and t.fee == 0)):
             await s.delete(e); n -= 1; e = None
         bank = await s.get(Setting, "bank")
+        if n >= t.slots and not e:          # full: suggest other open tournaments that still have room
+            cnt = dict((await s.execute(select(TEntry.tournament_id, func.count()).group_by(TEntry.tournament_id))).all())
+            alt = (await s.scalars(select(Tournament).where(Tournament.status == "open", Tournament.id != tid).order_by(Tournament.id.desc()))).all()
+            others = [(x, x.slots - cnt.get(x.id, 0)) for x in alt if cnt.get(x.id, 0) < x.slots][:3]
     st = e.status if e else None
     head = (f"🏆 <b>{esc(t.name)}</b>\n{esc(t.description or '')}\n\n" + (f"🎁 <b>Prizes:</b> {esc(t.prize)}\n" if t.prize else "")
             + f"💰 <b>Entry:</b> {'₦' + format(t.fee, ',') if t.fee else 'Free'}\n🗓 {esc(t.starts or 'TBA')}\n👥 {n}/{t.slots} registered")
@@ -767,7 +829,9 @@ async def tv(c: CallbackQuery):
     elif st == "submitted": body, rows = "\n\n⏳ Payment submitted. A person will verify it against the bank record.", []
     elif st == "confirmed": body, rows = "\n\n✅ You are registered. Room details will be sent here before the start.", ([[("Leave", f"tl:{tid}")]] if t.fee == 0 else [])
     elif n < t.slots: body, rows = "", [[(f"✅ Join · ₦{t.fee:,}" if t.fee else "✅ Join · free", f"tj:{tid}")]]
-    else: body, rows = "\n\n🚫 Full", []
+    else:
+        body = "\n\n🚫 <b>This tournament is full.</b>" + ("\nOther tournaments with space:" if others else "\nNo other tournament has space right now.")
+        rows = [[(f"{x.name} · {left} left", f"tv:{x.id}")] for x, left in others]
     await view(c, head + body, kb(rows + [[("⬅️ Back", "tour")]]), t.flyer_id)
 
 # ---- tournaments (admin)
@@ -819,7 +883,7 @@ async def tmenu(c, tid):
     async with Session() as s:
         t = await s.get(Tournament, tid); n = await s.scalar(select(func.count()).select_from(TEntry).where(TEntry.tournament_id == tid))
     await show(c, f"🏆 <b>{esc(t.name)}</b> · {t.status}\n🗓 {esc(t.starts or '')}\n👥 {n}/{t.slots}", kb([
-        [("Open/Close", f"tst:{tid}"), ("👥 Players", f"tpl:{tid}")], [("📨 Message players", f"tms:{tid}"), ("🗑 Delete", f"tdl:{tid}")], [("🏅 Record results", f"trs:{tid}"), ("💸 Set cost", f"tco:{tid}")], [("⬅️ Back", "atour")]]))
+        [("Open/Close", f"tst:{tid}"), ("👥 Players", f"tpl:{tid}")], [("📨 Message players", f"tms:{tid}"), ("🗑 Delete", f"tdl:{tid}")], [("🏅 Record results", f"trs:{tid}"), ("💸 Set cost", f"tco:{tid}")], [("🎁 Prizes paid", f"tpp:{tid}"), ("✅ Settle", f"tse:{tid}")], [("⬅️ Back", "atour")]]))
 @r.callback_query(F.data.startswith("atm:"))
 async def atm(c: CallbackQuery):
     if await need(c, "tournaments.manage"): await tmenu(c, int(c.data[4:]))
@@ -984,10 +1048,9 @@ async def apd(c: CallbackQuery):
 # ================= v4: More menu + tournament bank payments =================
 @r.callback_query(F.data == "more")
 async def more(c: CallbackQuery):
-    async with Session() as s:
-        on = {f.key: f.enabled for f in (await s.scalars(select(Feature))).all()}
-        pages = (await s.scalars(select(Page).where(Page.active).order_by(Page.sort, Page.id))).all()
-    items = ([("❤️ Favourites", "favs")] if on.get("favourites") else []) + [(pg.title, f"pg:{pg.id}") for pg in pages] + [("📜 Terms", "terms")]
+    on = await cached("features", 10, _features); pages = await cached("pages", 10, _pages)
+    items = ([("❤️ Favourites", "favs")] if on.get("favourites") else []) + ([("🤝 Affiliate", "aff")] if on.get("affiliate") else []) \
+            + [(pg.title, f"pg:{pg.id}") for pg in pages] + [("📜 Terms", "terms")]
     await show(c, "➕ <b>More</b>", kb([items[i:i + 2] for i in range(0, len(items), 2)] + [[("⬅️ Back", "home")]]))
 
 class TP(StatesGroup): ref = State(); receipt = State()
@@ -1040,7 +1103,9 @@ async def tc2(c: CallbackQuery):
         x = await s.execute(update(TEntry).where(TEntry.tournament_id == tid, TEntry.user_id == uid, TEntry.status == "submitted").values(status="confirmed", reviewed_by=c.from_user.id))
         if x.rowcount != 1: return await c.answer("Already handled", show_alert=True)
         t = await s.get(Tournament, tid); await audit(s, c.from_user.id, "tournament.pay_confirm", tid, {"user": uid})
+        aff = await mark_valid(s, uid, "tournament")
     await safe_send(bot, uid, text=f"✅ Payment confirmed. You are registered for <b>{esc(t.name)}</b>. Room details will be sent here before the start.")
+    if aff: await notify_valid(aff)
     await c.message.answer("Confirmed. Player notified."); await c.answer()
 @r.callback_query(F.data.startswith("tx:"))
 async def tx(c: CallbackQuery):
@@ -1056,3 +1121,23 @@ async def tx(c: CallbackQuery):
 async def restore_stock(s, o):
     """Give the reserved unit back when an order is rejected or expires."""
     await s.execute(update(Product).where(Product.id == o.product_id, Product.stock.is_not(None)).values(stock=Product.stock + 1))
+
+# ================= affiliate tracking hooks =================
+async def track_referral(uid, payload):
+    """Record who brought a brand-new user. One referrer per user, never yourself, never an existing customer."""
+    code = payload[:16].upper()
+    async with Session() as s, s.begin():
+        if not await feature_on(s, "affiliate"): return
+        u = await s.get(User, uid)
+        if not u or now() - u.created_at > timedelta(hours=1): return
+        if await s.get(Referral, uid): return
+        a = (await s.scalars(select(Affiliate).where(Affiliate.code == code, Affiliate.status == "approved"))).first()
+        if not a or a.tg_id == uid: return
+        s.add(Referral(user_id=uid, affiliate_id=a.tg_id)); await audit(s, uid, "affiliate.referral", a.tg_id)
+async def mark_valid(s, uid, via):
+    """Call after a payment is CONFIRMED by a person (or by Telegram for Stars). Returns the affiliate to notify."""
+    r = await s.execute(update(Referral).where(Referral.user_id == uid, Referral.valid_at.is_(None)).values(valid_at=now(), valid_via=via))
+    if r.rowcount != 1: return None
+    return (await s.get(Referral, uid)).affiliate_id
+async def notify_valid(aff):
+    await safe_send(bot, aff, text="🎉 One of your referrals just made a confirmed payment. It counts after the review period.")

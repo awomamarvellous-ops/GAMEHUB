@@ -1,15 +1,15 @@
 """Finance and safety tools: users (suspend/block), sales + profit reports, expenses, backup/restore,
 1v1 money settings, tournament results + leaderboard + registrations."""
-import io, json
+import asyncio, io, json, secrets
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from aiogram import Router, F
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message, BufferedInputFile
-from sqlalchemy import select, func, text, DateTime
+from aiogram.types import CallbackQuery, Message, BufferedInputFile, InlineKeyboardButton as B, InlineKeyboardMarkup as M
+from sqlalchemy import select, func, text, update, DateTime
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from bot import bot, kb, show, esc, safe_send, need, Throttle
+from bot import bot, kb, show, esc, safe_send, need, Throttle, acat, feature_on
 from config import settings
 from db import *
 from perms import audit, can
@@ -53,6 +53,7 @@ async def us(c: CallbackQuery):
         if uid == settings.owner_id: return await c.answer("The owner cannot be restricted.", show_alert=True)
         async with Session() as s, s.begin():
             u = await s.get(User, uid); u.status = st; await audit(s, c.from_user.id, "user.status", uid, {"to": st})
+        Throttle.cache.pop(uid, None)      # the change applies on their very next tap
         if st != "active": await safe_send(bot, uid, text="Your account has been restricted. Contact the administrator.") if st == "suspended" else None
     t, mk = await user_card(c, uid); await show(c, t, mk)
 
@@ -67,22 +68,14 @@ async def rpd(c: CallbackQuery):
     d = int(c.data[4:]); nowl = datetime.now(LAGOS)
     start = nowl.replace(hour=0, minute=0, second=0, microsecond=0) if d == 1 else nowl - timedelta(days=d)
     async with Session() as s:
-        async def one(q): return (await s.execute(q)).one()
-        shop = {}
-        for cur in ("NGN", "XTR"):
-            shop[cur] = await one(select(func.count(), func.coalesce(func.sum(Order.amount), 0), func.coalesce(func.sum(Order.cost), 0)).where(Order.status == "COMPLETED", Order.currency == cur, Order.updated_at >= start))
-        tr = await one(select(func.count(), func.coalesce(func.sum(TEntry.amount), 0)).where(TEntry.status == "confirmed", TEntry.amount > 0, TEntry.created_at >= start))
-        tcost = await s.scalar(select(func.coalesce(func.sum(Tournament.cost), 0)).where(Tournament.created_at >= start))
-        ar_ = await one(select(func.count(), func.coalesce(func.sum(Match.fee), 0)).where(Match.status == "COMPLETED", Match.stake > 0, Match.created_at >= start))
-        exp = await s.scalar(select(func.coalesce(func.sum(Expense.amount), 0)).where(Expense.at >= start))
-    (sn, sr, sc_), (xn, xr_, xc) = shop["NGN"], shop["XTR"]
-    rev = sr + tr[1] + ar_[1]; cost = sc_ + tcost + exp; profit = rev - cost
+        x = await calc(s, start)
+        st = (await s.execute(select(func.count(), func.coalesce(func.sum(Order.amount), 0), func.coalesce(func.sum(Order.cost), 0)).where(Order.status == "COMPLETED", Order.currency == "XTR", Order.updated_at >= start))).one()
     label = {1: "Today", 7: "Last 7 days", 30: "Last 30 days"}[d]
-    t = (f"💰 <b>{label}</b>\n\n🛍 Shop (₦): {sn} sales · revenue {n_(sr)} · cost {n_(sc_)} · profit {n_(sr - sc_)}\n"
-         f"🏆 Tournaments: {tr[0]} entries · revenue {n_(tr[1])} · event cost {n_(tcost)}\n⚔️ 1v1 commission: {ar_[0]} matches · {n_(ar_[1])}\n🧾 Other expenses: {n_(exp)}\n\n"
-         f"<b>Revenue {n_(rev)}\nCosts {n_(cost)}\nNet profit {n_(profit)}</b>")
-    if xn: t += f"\n\n⭐ Stars shop: {xn} sales · {xr_} ★ revenue · {xc} ★ cost · {xr_ - xc} ★ profit"
-    t += "\n\n<i>1v1 stakes are held for players, so only the commission counts as income.</i>"
+    t = (f"💰 <b>{label}</b>\n\n🛍 Shop: {x['sn']} sales · revenue {n_(x['sr'])} · cost {n_(x['sc'])}\n"
+         f"🏆 Tournaments settled: {x['tn']} · fees {n_(x['tf'])} − prizes {n_(x['tp'])} − event costs {n_(x['tc'])}\n"
+         f"⚔️ 1v1 commission: {n_(x['fee'])}\n🧾 Other expenses: {n_(x['exp'])}\n\n<b>Revenue {n_(x['rev'])}\nCosts {n_(x['cost'])}\nNet profit {n_(x['profit'])}</b>")
+    if st[0]: t += f"\n\n⭐ Stars shop: {st[0]} sales · {st[1]} ★ revenue · {st[2]} ★ cost · {st[1] - st[2]} ★ profit"
+    t += f"\n\n💼 Tournament money held, not yet settled (NOT profit): {n_(x['held'])}\n<i>1v1 stakes belong to the players, so only the commission counts.</i>"
     await show(c, t, kb([[("⬅️ Back", "rpt")]]))
 
 # ================= expenses =================
@@ -294,15 +287,17 @@ class PS(StatesGroup): pid = State(); pct = State(); pay = State()
 async def calc(s, start):
     async def one(q): return (await s.execute(q)).one()
     sn, sr, sc_ = await one(select(func.count(), func.coalesce(func.sum(Order.amount), 0), func.coalesce(func.sum(Order.cost), 0)).where(Order.status == "COMPLETED", Order.currency == "NGN", Order.updated_at >= start))
-    tr = await one(select(func.count(), func.coalesce(func.sum(TEntry.amount), 0)).where(TEntry.status == "confirmed", TEntry.amount > 0, TEntry.created_at >= start))
-    tcost = await s.scalar(select(func.coalesce(func.sum(Tournament.cost), 0)).where(Tournament.created_at >= start))
+    ts = (await s.scalars(select(Tournament).where(Tournament.settled.is_(True), Tournament.settled_at >= start))).all(); tf = tp = tc_ = 0
+    for t in ts:     # a tournament only becomes profit once settled: fees minus prizes paid minus event cost
+        tf += await s.scalar(select(func.coalesce(func.sum(TEntry.amount), 0)).where(TEntry.tournament_id == t.id, TEntry.status == "confirmed")); tp += t.prize_paid; tc_ += t.cost
+    held = await s.scalar(select(func.coalesce(func.sum(TEntry.amount), 0)).select_from(TEntry).join(Tournament, Tournament.id == TEntry.tournament_id).where(Tournament.settled.is_not(True), TEntry.status == "confirmed"))
     fee = await s.scalar(select(func.coalesce(func.sum(Match.fee), 0)).where(Match.status == "COMPLETED", Match.stake > 0, Match.created_at >= start))
     exp = await s.scalar(select(func.coalesce(func.sum(Expense.amount), 0)).where(Expense.at >= start))
-    rev = sr + tr[1] + fee; cost = sc_ + tcost + exp
-    return {"rev": rev, "cost": cost, "profit": rev - cost}
+    rev = sr + tf + fee; cost = sc_ + tp + tc_ + exp
+    return dict(sn=sn, sr=sr, sc=sc_, tn=len(ts), tf=tf, tp=tp, tc=tc_, held=held, fee=fee, exp=exp, rev=rev, cost=cost, profit=rev - cost)
 async def pnums(s):
     pid = await s.get(Setting, "partner_id"); pc = await s.get(Setting, "partner_pct")
-    pid = int(pid.value) if pid else None; pct = int(pc.value) if pc else 40
+    pid = int(pid.value) if pid else None; pct = (int(pc.value) if pc else 40) if pid else 0     # no partner set: the owner keeps 100%
     profit = (await calc(s, EPOCH))["profit"]; pool = max(profit, 0)       # a loss is not shared out as a debt
     earned = pool * pct // 100
     paid = await s.scalar(select(func.coalesce(func.sum(PartnerPayout.amount), 0)))
@@ -310,13 +305,8 @@ async def pnums(s):
 @xr.callback_query(F.data == "myearn")
 async def myearn(c: CallbackQuery):
     if not await need(c, "partner.view"): return
-    async with Session() as s:
-        pid, pct, profit, earned, paid, bal, _ = await pnums(s)
-        today = await calc(s, datetime.now(LAGOS).replace(hour=0, minute=0, second=0, microsecond=0)); m30 = await calc(s, datetime.now(LAGOS) - timedelta(days=30))
-    sh = lambda p: n_(max(p, 0) * pct // 100)
-    await show(c, f"💼 <b>My earnings</b>\nYour share: <b>{pct}%</b> of net profit\n\n💰 <b>Balance: {n_(bal)}</b>\nEarned so far: {n_(earned)}\nPaid to you: {n_(paid)}\n\n"
-                  f"Today: profit {n_(today['profit'])} → your share {sh(today['profit'])}\nLast 30 days: profit {n_(m30['profit'])} → your share {sh(m30['profit'])}\nAll time: profit {n_(profit)}"
-                  + ("\n\n<i>No profit to share yet.</i>" if profit <= 0 else "") + "\n\n<i>Profit = sales and fees minus costs and expenses recorded by the owner.</i>", kb([[("🔄 Refresh", "myearn")], [("⬅️ Back", "adm")]]))
+    async with Session() as s: bal = (await pnums(s))[5]
+    await show(c, f"💼 <b>My balance</b>\n\n💰 <b>{n_(bal)}</b>", kb([[("🔄 Refresh", "myearn")], [("⬅️ Back", "adm")]]))
 @xr.callback_query(F.data == "apsplit")
 async def apsplit(c: CallbackQuery):
     if not await need(c, "partner.manage"): return
@@ -367,3 +357,336 @@ async def ps_pay(m: Message, state: FSMContext):
     await state.clear()
     if pid: await safe_send(bot, pid, text=f"💸 A payout of {n_(amt)} was recorded for you.")
     await m.answer("Recorded. The partner's balance is reduced.", reply_markup=kb([[("🤝 Partner split", "apsplit")]]))
+
+# ================= analytics + every user =================
+@xr.callback_query(F.data == "ana")
+async def ana(c: CallbackQuery):
+    if not await need(c, "analytics.view"): return
+    t = now()
+    async with Session() as s:
+        q = lambda *w: s.scalar(select(func.count()).select_from(User).where(*w))
+        total = await q(); a1 = await q(User.last_seen >= t - timedelta(days=1)); a7 = await q(User.last_seen >= t - timedelta(days=7)); a30 = await q(User.last_seen >= t - timedelta(days=30))
+        n1 = await q(User.created_at >= t - timedelta(days=1)); n7 = await q(User.created_at >= t - timedelta(days=7)); bad = await q(User.status != "active")
+        done = await s.scalar(select(func.count()).select_from(Order).where(Order.status == "COMPLETED"))
+        wait = (await s.scalar(select(func.count()).select_from(Order).where(Order.status.in_(["PAYMENT_SUBMITTED", "UNDER_REVIEW"])))) + (await s.scalar(select(func.count()).select_from(TEntry).where(TEntry.status == "submitted"))) + (await s.scalar(select(func.count()).select_from(MPay).where(MPay.status == "submitted")))
+        live = await s.scalar(select(func.count()).select_from(Match).where(Match.status.in_(["LIVE", "AWAITING_STAKES", "VERIFYING", "DISPUTED"])))
+    await show(c, f"📈 <b>Analytics</b>\n\n👥 Total users: <b>{total}</b>\n🟢 Active today: {a1}\n🟢 Active this week: {a7}\n🟡 Active this month: {a30}\n⚪ Inactive (30+ days): {total - a30}\n"
+                  f"🆕 New today: {n1} · this week: {n7}\n🚫 Suspended or blocked: {bad}\n\n📦 Completed orders: {done}\n💳 Payments waiting: {wait}\n⚔️ Matches in progress: {live}",
+               kb([[("👥 All users", "usl:0"), ("🔎 Find user", "ausf")], [("💰 Sales & profit", "rpt"), ("📊 Overview", "aover")], [("⬅️ Back", "ag:reports")]]))
+@xr.callback_query(F.data.startswith("usl:"))
+async def usl(c: CallbackQuery):
+    if not await need(c, "analytics.view"): return
+    page, PAGE, t = int(c.data[4:]), 10, now()
+    async with Session() as s:
+        total = await s.scalar(select(func.count()).select_from(User))
+        us_ = (await s.scalars(select(User).order_by(User.last_seen.desc().nulls_last(), User.created_at.desc()).offset(page * PAGE).limit(PAGE))).all()
+    def icon(u):
+        if u.status != "active": return "🚫"
+        if not u.last_seen: return "⚪"
+        return "🟢" if t - u.last_seen < timedelta(days=7) else "🟡" if t - u.last_seen < timedelta(days=30) else "⚪"
+    rows = [[(f"{icon(u)} {u.name or u.tg_id}", f"us:{u.tg_id}:v")] for u in us_]
+    nav = ([("⬅️ Prev", f"usl:{page-1}")] if page else []) + ([("Next ➡️", f"usl:{page+1}")] if (page + 1) * PAGE < total else [])
+    await show(c, f"👥 <b>Users</b> {page*PAGE+1}–{min((page+1)*PAGE, total)} of {total}\n🟢 this week · 🟡 this month · ⚪ inactive · 🚫 restricted", kb(rows + ([nav] if nav else []) + [[("⬅️ Back", "ana")]]))
+
+# ================= tournament prizes + settlement =================
+class TPP(StatesGroup): val = State()
+@xr.callback_query(F.data.startswith("tpp:"))
+async def tpp(c: CallbackQuery, state: FSMContext):
+    if not await need(c, "tournaments.manage"): return
+    async with Session() as s: t = await s.get(Tournament, int(c.data[4:]))
+    if t.settled: return await c.answer("This tournament is already settled.", show_alert=True)
+    await state.update_data(tid=t.id); await state.set_state(TPP.val)
+    await c.message.answer("Total prize money you paid out to winners for this tournament, in ₦ (the full total, not just the latest payment)."); await c.answer()
+@xr.message(TPP.val, F.text)
+async def tpp_val(m: Message, state: FSMContext):
+    if not m.text.isdigit(): return await m.answer("Send a whole number.")
+    d = await state.get_data()
+    async with Session() as s, s.begin():
+        if not await can(s, m.from_user.id, "tournaments.manage"): return await m.answer("Access denied")
+        t = await s.get(Tournament, d["tid"])
+        if t.settled: return await m.answer("Already settled.")
+        t.prize_paid = int(m.text); await audit(s, m.from_user.id, "tournament.prizes", d["tid"], {"paid": int(m.text)})
+    await state.clear(); await m.answer("Saved. Tap Settle when everything is paid.", reply_markup=kb([[("🏆 Tournaments", "atour")]]))
+@xr.callback_query(F.data.startswith("tse:"))
+async def tse(c: CallbackQuery):
+    if not await need(c, "tournaments.manage"): return
+    tid = int(c.data[4:])
+    async with Session() as s:
+        t = await s.get(Tournament, tid)
+        fees = await s.scalar(select(func.coalesce(func.sum(TEntry.amount), 0)).where(TEntry.tournament_id == tid, TEntry.status == "confirmed"))
+        waiting = await s.scalar(select(func.count()).select_from(TEntry).where(TEntry.tournament_id == tid, TEntry.status == "submitted"))
+    if t.settled: return await c.answer("Already settled.", show_alert=True)
+    if waiting: return await c.answer(f"{waiting} payment(s) still need checking first.", show_alert=True)
+    await c.message.answer(f"✅ <b>Settle {esc(t.name)}</b>\nFees collected: {n_(fees)}\nPrizes paid: {n_(t.prize_paid)}\nEvent cost: {n_(t.cost)}\n<b>Profit: {n_(fees - t.prize_paid - t.cost)}</b>\n\nOnly after settling does this count as profit.",
+                           reply_markup=kb([[("Yes, settle", f"tse2:{tid}"), ("Cancel", "adm")]])); await c.answer()
+@xr.callback_query(F.data.startswith("tse2:"))
+async def tse2(c: CallbackQuery):
+    if not await need(c, "tournaments.manage"): return
+    tid = int(c.data[5:])
+    async with Session() as s, s.begin():
+        r = await s.execute(update(Tournament).where(Tournament.id == tid, Tournament.settled.is_not(True)).values(settled=True, settled_at=now(), status="closed"))
+        if r.rowcount != 1: return await c.answer("Already settled.", show_alert=True)
+        await audit(s, c.from_user.id, "tournament.settle", tid)
+    await c.message.answer("Settled. Its profit now counts in your reports."); await c.answer()
+
+# ================= broadcast: message, WhatsApp group, tournament =================
+async def blast(ids, by, label, send):
+    ok = 0
+    for u in ids:                       # about 20 messages a second, under Telegram's limit
+        try:
+            if await send(u): ok += 1
+        except Exception: pass
+        await asyncio.sleep(0.05)
+    await safe_send(bot, by, text=f"📣 {label}: delivered to {ok} of {len(ids)} people.")
+async def audience():
+    async with Session() as s: return list(await s.scalars(select(User.tg_id).where(User.status == "active")))
+@xr.callback_query(F.data == "abc")
+async def abc_menu(c: CallbackQuery):
+    if not await need(c, "announcements.send"): return
+    await show(c, "📣 <b>Broadcast</b>\nSend to every active user.", kb([[("✏️ Message", "abcm")], [("💬 WhatsApp group", "abw")], [("🏆 Tournament", "abt")], [("⬅️ Back", "ag:people")]]))
+class WA(StatesGroup): link = State()
+@xr.callback_query(F.data == "abw")
+async def abw(c: CallbackQuery):
+    if not await need(c, "announcements.send"): return
+    async with Session() as s: l = await s.get(Setting, "wa_link")
+    await show(c, "💬 <b>WhatsApp group broadcast</b>\nCurrent link: " + (esc(l.value) if l else "not set"), kb(([[("📤 Send to everyone", "abws")]] if l else []) + [[("✏️ Set or change link", "abwl")], [("⬅️ Back", "abc")]]))
+@xr.callback_query(F.data == "abwl")
+async def abwl(c: CallbackQuery, state: FSMContext):
+    if not await need(c, "announcements.send"): return
+    await state.set_state(WA.link); await c.message.answer("Send the WhatsApp group invite link (it starts with https://chat.whatsapp.com/)."); await c.answer()
+@xr.message(WA.link, F.text)
+async def wa_link(m: Message, state: FSMContext):
+    t = m.text.strip()
+    if not t.startswith(("https://chat.whatsapp.com/", "https://wa.me/", "https://whatsapp.com/")): return await m.answer("That is not a WhatsApp link. It should start with https://chat.whatsapp.com/")
+    async with Session() as s, s.begin():
+        if not await can(s, m.from_user.id, "announcements.send"): return await m.answer("Access denied")
+        r = await s.get(Setting, "wa_link")
+        if r: r.value = t
+        else: s.add(Setting(key="wa_link", value=t))
+        await audit(s, m.from_user.id, "broadcast.wa_link")
+    await state.clear(); await m.answer("Saved.", reply_markup=kb([[("💬 WhatsApp broadcast", "abw")]]))
+@xr.callback_query(F.data == "abws")
+async def abws(c: CallbackQuery):
+    if not await need(c, "announcements.send"): return
+    n = len(await audience()); await c.message.answer(f"Send the WhatsApp invite to {n} people?", reply_markup=kb([[("Yes, send", "abws2"), ("Cancel", "abc")]])); await c.answer()
+@xr.callback_query(F.data == "abws2")
+async def abws2(c: CallbackQuery):
+    if not await need(c, "announcements.send"): return
+    async with Session() as s, s.begin(): l = await s.get(Setting, "wa_link"); await audit(s, c.from_user.id, "broadcast.whatsapp")
+    ids = await audience(); mk = M(inline_keyboard=[[B(text="💬 Join WhatsApp group", url=l.value)]])
+    asyncio.create_task(blast(ids, c.from_user.id, "WhatsApp invite", lambda u: safe_send(bot, u, text="💬 <b>Join the GAMEHUB community on WhatsApp</b>\nNews, tournaments and support in one place.", reply_markup=mk)))
+    await c.message.answer(f"Sending to {len(ids)} people. I will tell you when it finishes."); await c.answer()
+@xr.callback_query(F.data == "abt")
+async def abt(c: CallbackQuery):
+    if not await need(c, "announcements.send"): return
+    async with Session() as s:
+        ts = (await s.scalars(select(Tournament).where(Tournament.status == "open").order_by(Tournament.id.desc()))).all()
+        cnt = dict((await s.execute(select(TEntry.tournament_id, func.count()).group_by(TEntry.tournament_id))).all())
+    ts = [t for t in ts if cnt.get(t.id, 0) < t.slots]
+    await show(c, "🏆 <b>Broadcast a tournament</b>\nPick one with open slots." if ts else "No open tournament with free slots.", kb([[(t.name, f"abt1:{t.id}")] for t in ts] + [[("⬅️ Back", "abc")]]))
+@xr.callback_query(F.data.startswith("abt1:"))
+async def abt1(c: CallbackQuery):
+    if not await need(c, "announcements.send"): return
+    tid = int(c.data[5:]); n = len(await audience())
+    await c.message.answer(f"Send this tournament to {n} people? They can join straight from the message.", reply_markup=kb([[("Yes, send", f"abt2:{tid}"), ("Cancel", "abc")]])); await c.answer()
+@xr.callback_query(F.data.startswith("abt2:"))
+async def abt2(c: CallbackQuery):
+    if not await need(c, "announcements.send"): return
+    tid = int(c.data[5:])
+    async with Session() as s, s.begin():
+        t = await s.get(Tournament, tid); left = t.slots - await s.scalar(select(func.count()).select_from(TEntry).where(TEntry.tournament_id == tid)); await audit(s, c.from_user.id, "broadcast.tournament", tid)
+    cap = (f"🏆 <b>{esc(t.name)}</b>\n{esc((t.description or '')[:300])}\n\n" + (f"🎁 Prizes: {esc(t.prize)}\n" if t.prize else "") + f"💰 Entry: {'₦' + format(t.fee, ',') if t.fee else 'Free'}\n🗓 {esc(t.starts or 'TBA')}\n👥 {left} slots left")
+    mk = M(inline_keyboard=[[B(text="✅ Join now", callback_data=f"tj:{tid}")], [B(text="ℹ️ Details", callback_data=f"tv:{tid}")]])
+    send = (lambda u: safe_send(bot, u, "send_photo", photo=t.flyer_id, caption=cap[:1024], reply_markup=mk)) if t.flyer_id else (lambda u: safe_send(bot, u, text=cap, reply_markup=mk))
+    ids = await audience(); asyncio.create_task(blast(ids, c.from_user.id, "Tournament broadcast", send))
+    await c.message.answer(f"Sending to {len(ids)} people. I will tell you when it finishes."); await c.answer()
+
+# ================= shop categories: Prime 0 to 8 =================
+@xr.callback_query(F.data == "cprime")
+async def cprime(c: CallbackQuery):
+    if not await need(c, "categories.manage"): return
+    async with Session() as s, s.begin():
+        have = set(await s.scalars(select(Category.name))); add = [f"Prime {i}" for i in range(9) if f"Prime {i}" not in have]
+        s.add_all([Category(name=n) for n in add]); await audit(s, c.from_user.id, "category.prime", detail={"added": add})
+    await acat(c)
+
+# ================= affiliate program: qualified referrals + milestone rewards =================
+_UN = []
+async def uname():
+    if not _UN: _UN.append((await bot.get_me()).username)
+    return _UN[0]
+DEFAULT_MILES = "50:500,100:1000,250:3000,500:10000"       # qualified referrals : TOTAL reward so far (cumulative, not added together)
+async def acfg(s):
+    out = {}
+    for k, d in (("aff_miles", DEFAULT_MILES), ("aff_hold", "24"), ("aff_reward", "")):
+        r = await s.get(Setting, k); out[k] = r.value if r else d
+    return out
+def parse_miles(txt):
+    try: pairs = sorted((int(a), int(b)) for a, b in (x.split(":") for x in txt.replace(" ", "").split(",") if x))
+    except ValueError: return None
+    if not pairs or any(a <= 0 or b < 0 for a, b in pairs) or len({a for a, _ in pairs}) != len(pairs): return None
+    if any(pairs[i][1] < pairs[i - 1][1] for i in range(1, len(pairs))): return None
+    return pairs
+def miles_of(cf): return parse_miles(cf["aff_miles"]) or parse_miles(DEFAULT_MILES)
+def earned_for(pairs, n): return max([rw for ct, rw in pairs if n >= ct], default=0)     # cumulative: 500 qualified = Rs 10,000 total, not 14,500
+async def counts(s, aid, hold):
+    cut = now() - timedelta(hours=hold)
+    total = await s.scalar(select(func.count()).select_from(Referral).where(Referral.affiliate_id == aid))
+    paid = await s.scalar(select(func.count()).select_from(Referral).where(Referral.affiliate_id == aid, Referral.valid_at.is_not(None)))
+    counted = await s.scalar(select(func.count()).select_from(Referral).where(Referral.affiliate_id == aid, Referral.valid_at <= cut))
+    return total, paid, counted
+async def paid_out(s, aid): return await s.scalar(select(func.coalesce(func.sum(AffPayout.amount), 0)).where(AffPayout.affiliate_id == aid))
+def bar(n, tgt):
+    f = min(10, n * 10 // max(tgt, 1)); return "▰" * f + "▱" * (10 - f)
+@xr.callback_query(F.data == "aff")
+async def aff(c: CallbackQuery):
+    async with Session() as s:
+        if not await feature_on(s, "affiliate"): return await c.answer("The affiliate program is not open yet.", show_alert=True)
+        a = await s.get(Affiliate, c.from_user.id); cf = await acfg(s); pairs = miles_of(cf); tgt = pairs[-1][0]
+        st = await counts(s, c.from_user.id, int(cf["aff_hold"])) if a and a.status == "approved" else None
+        got = await paid_out(s, c.from_user.id) if st else 0
+    if not a:
+        ms = "\n".join(f"• {ct:,} qualified → ₦{rw:,} total" for ct, rw in pairs)
+        return await show(c, f"🤝 <b>Affiliate program</b>\nShare your link and earn milestone rewards.\n\nA <b>qualified referral</b> is a brand-new person who joins with your link and whose first payment (shop, paid tournament entry or 1v1 stake) is confirmed by our team. Signing up alone does not count.\n\n🏁 Rewards (total, not added together):\n{ms}"
+                          + (f"\n\n🎁 {esc(cf['aff_reward'])}" if cf["aff_reward"] else ""), kb([[("✅ Apply to join", "affy")], [("⬅️ Back", "more")]]))
+    if a.status == "pending": return await show(c, "🤝 Your application is being reviewed. You will get a message when it is approved.", kb([[("⬅️ Back", "more")]]))
+    if a.status == "suspended": return await show(c, "🤝 Your affiliate access is paused. Contact support.", kb([[("⬅️ Back", "more")]]))
+    total, paid, counted = st; earned = earned_for(pairs, counted); link = f"https://t.me/{await uname()}?start=ref_{a.code}"
+    nxt = next(((ct, rw) for ct, rw in pairs if counted < ct), None)
+    nl = f"⬆️ {nxt[0] - counted} more qualified referrals to unlock ₦{nxt[1]:,}" if nxt else "🏆 You have unlocked every milestone!"
+    ms = "  ".join(f"{'✅' if counted >= ct else '⬜'} {ct}" for ct, _ in pairs)
+    await show(c, f"🤝 <b>Affiliate dashboard</b>\n\n🔗 Your link:\n<code>{link}</code>\n\n📊 <b>Qualified referrals: {counted:,} / {tgt:,}</b> ({counted * 100 / tgt:.1f}%)\n{bar(counted, tgt)}\n{nl}\n\n"
+                  f"💰 Earned: ₦{earned:,}\n💸 Paid to you: ₦{got:,}\n<b>Balance: ₦{earned - got:,}</b>\n\n<b>Referral activity</b>\n👤 Joined, no payment yet: {total - paid}\n⏳ Paid, in review ({cf['aff_hold']}h): {paid - counted}\n✅ Qualified: {counted}\n\n🏁 {ms}"
+                  + (f"\n\n🎁 {esc(cf['aff_reward'])}" if cf["aff_reward"] else "") + "\n\n<i>Only new people who join through your link and then pay are counted. Your own accounts never count.</i>",
+               kb([[("🔄 Refresh", "aff"), ("🏆 Leaderboard", "afl")], [("⬅️ Back", "more")]]))
+@xr.callback_query(F.data == "afl")
+async def afl(c: CallbackQuery):
+    async with Session() as s:
+        if not await feature_on(s, "affiliate"): return await c.answer("Not available.", show_alert=True)
+        cf = await acfg(s); cut = now() - timedelta(hours=int(cf["aff_hold"]))
+        rows = (await s.execute(select(Referral.affiliate_id, func.count().label("n")).join(Affiliate, Affiliate.tg_id == Referral.affiliate_id).where(Referral.valid_at <= cut, Affiliate.status == "approved")
+                                .group_by(Referral.affiliate_id).order_by(func.count().desc()).limit(10))).all()
+        names = {u: (await s.get(User, u)).name for u, _ in rows}
+    medal = ["🥇", "🥈", "🥉"]
+    await show(c, "🏆 <b>Top affiliates</b>\n\n" + ("\n".join(f"{medal[i] if i < 3 else str(i + 1) + '.'} {esc(names[u] or str(u))} · {n} qualified" for i, (u, n) in enumerate(rows)) or "No qualified referrals yet. Be the first!"), kb([[("⬅️ Back", "aff")]]))
+@xr.callback_query(F.data == "affy")
+async def affy(c: CallbackQuery):
+    async with Session() as s, s.begin():
+        if await s.get(Affiliate, c.from_user.id): return await c.answer("You already applied.", show_alert=True)
+        for _ in range(5):
+            code = secrets.token_hex(4).upper()
+            if not (await s.scalars(select(Affiliate).where(Affiliate.code == code))).first(): break
+        s.add(Affiliate(tg_id=c.from_user.id, code=code)); await audit(s, c.from_user.id, "affiliate.apply", c.from_user.id)
+    await safe_send(bot, settings.owner_id, text=f"🤝 New affiliate application: {esc(c.from_user.full_name)} (<code>{c.from_user.id}</code>)", reply_markup=kb([[("✅ Approve", f"afa:{c.from_user.id}:1"), ("❌ Reject", f"afa:{c.from_user.id}:0")]]))
+    await c.answer("Application sent."); await aff(c)
+@xr.callback_query(F.data == "aaf")
+async def aaf(c: CallbackQuery):
+    if not await need(c, "affiliate.manage"): return
+    async with Session() as s:
+        cf = await acfg(s); tgt = miles_of(cf)[-1][0]; cut = now() - timedelta(hours=int(cf["aff_hold"]))
+        affs = (await s.execute(select(Affiliate, User.name).join(User, User.tg_id == Affiliate.tg_id, isouter=True).where(Affiliate.status != "pending"))).all()
+        cnt = dict((await s.execute(select(Referral.affiliate_id, func.count()).where(Referral.valid_at <= cut).group_by(Referral.affiliate_id))).all())
+        pend = await s.scalar(select(func.count()).select_from(Affiliate).where(Affiliate.status == "pending"))
+    affs = sorted(affs, key=lambda x: -cnt.get(x[0].tg_id, 0))[:20]
+    await show(c, "🤝 <b>Affiliates</b>\nQualified referrals shown against the top milestone.", kb([[(f"⏳ Pending ({pend})", "afp"), ("⚙️ Program settings", "afs")]]
+               + [[(f"{'⏸ ' if a.status == 'suspended' else ''}{nm or a.tg_id} · {cnt.get(a.tg_id, 0)}/{tgt}", f"afv:{a.tg_id}")] for a, nm in affs] + [[("⬅️ Back", "adm")]]))
+@xr.callback_query(F.data == "afp")
+async def afp(c: CallbackQuery):
+    if not await need(c, "affiliate.manage"): return
+    async with Session() as s: ps = (await s.execute(select(Affiliate, User.name).join(User, User.tg_id == Affiliate.tg_id, isouter=True).where(Affiliate.status == "pending"))).all()
+    await show(c, "⏳ <b>Pending applications</b>" if ps else "No pending applications.", kb([[(f"{nm or a.tg_id}", f"afv:{a.tg_id}")] for a, nm in ps] + [[("⬅️ Back", "aaf")]]))
+@xr.callback_query(F.data.startswith("afv:"))
+async def afv(c: CallbackQuery):
+    if not await need(c, "affiliate.manage"): return
+    aid = int(c.data[4:])
+    async with Session() as s:
+        a = await s.get(Affiliate, aid); u = await s.get(User, aid); cf = await acfg(s); pairs = miles_of(cf)
+        total, paid, counted = await counts(s, aid, int(cf["aff_hold"])); got = await paid_out(s, aid)
+    earned = earned_for(pairs, counted); rate = paid * 100 // total if total else 0; flag = ""
+    if total >= 20 and rate > 70: flag = "\n⚠️ Unusually high conversion. Check these referrals."
+    if total >= 50 and rate < 2: flag = "\n⚠️ Very low conversion. Possibly fake sign-ups."
+    cpq = f"\nCost per qualified referral: ₦{earned // counted:,}" if counted else ""
+    rows = ([[("✅ Approve", f"afa:{aid}:1"), ("❌ Reject", f"afa:{aid}:0")]] if a.status == "pending" else
+            [[("⏸ Pause", f"afx:{aid}:s") if a.status == "approved" else ("▶️ Reactivate", f"afx:{aid}:a")], [("💸 Record payout", f"afpay:{aid}")]])
+    await show(c, f"🤝 <b>{esc((u.name if u else '') or aid)}</b> (<code>{aid}</code>)\nStatus: {a.status}\nJoined: {total} · paid: {paid} · qualified: {counted}\nConversion: {rate}%{flag}\n\n💰 Earned ₦{earned:,} · paid ₦{got:,} · <b>balance ₦{earned - got:,}</b>{cpq}", kb(rows + [[("⬅️ Back", "aaf")]]))
+class AP(StatesGroup): val = State()
+@xr.callback_query(F.data.startswith("afpay:"))
+async def afpay(c: CallbackQuery, state: FSMContext):
+    if not await need(c, "affiliate.manage"): return
+    await state.update_data(aid=int(c.data[6:])); await state.set_state(AP.val); await c.message.answer("How much (₦) did you pay this affiliate? Pay by bank first, then record it here."); await c.answer()
+@xr.message(AP.val, F.text)
+async def ap_val(m: Message, state: FSMContext):
+    if not m.text.isdigit() or int(m.text) <= 0: return await m.answer("Send a whole number above zero.")
+    d = await state.get_data(); amt = int(m.text)
+    async with Session() as s, s.begin():
+        if not await can(s, m.from_user.id, "affiliate.manage"): return await m.answer("Access denied")
+        cf = await acfg(s); total, paid, counted = await counts(s, d["aid"], int(cf["aff_hold"])); bal = earned_for(miles_of(cf), counted) - await paid_out(s, d["aid"])
+        if amt > bal: return await m.answer(f"That is more than the balance (₦{bal:,}).")
+        u = await s.get(User, d["aid"])
+        s.add(AffPayout(affiliate_id=d["aid"], amount=amt, by=m.from_user.id))
+        s.add(Expense(label=f"Affiliate payout: {(u.name if u else d['aid'])}"[:120], amount=amt, by=m.from_user.id))     # reduces profit before the partner split
+        await audit(s, m.from_user.id, "affiliate.payout", d["aid"], {"amount": amt})
+    await state.clear(); await safe_send(bot, d["aid"], text=f"💸 A payout of ₦{amt:,} was recorded for you. Thank you!")
+    await m.answer("Recorded, and added to your expenses.", reply_markup=kb([[("🤝 Affiliates", "aaf")]]))
+@xr.callback_query(F.data.startswith("afa:"))
+async def afa(c: CallbackQuery):
+    if not await need(c, "affiliate.manage"): return
+    _, aid, ok = c.data.split(":"); aid = int(aid)
+    async with Session() as s, s.begin():
+        a = await s.get(Affiliate, aid)
+        if not a or a.status != "pending": return await c.answer("Already handled.", show_alert=True)
+        if ok == "1": a.status, a.approved_by = "approved", c.from_user.id
+        else: await s.delete(a)
+        await audit(s, c.from_user.id, "affiliate.decide", aid, {"approved": ok == "1"})
+    await safe_send(bot, aid, text="🎉 You are approved as a GAMEHUB affiliate. Open ➕ More, then 🤝 Affiliate, to get your link." if ok == "1" else "Your affiliate application was not approved.")
+    await c.answer("Done"); await aaf(c)
+@xr.callback_query(F.data.startswith("afx:"))
+async def afx(c: CallbackQuery):
+    if not await need(c, "affiliate.manage"): return
+    _, aid, w = c.data.split(":")
+    async with Session() as s, s.begin():
+        a = await s.get(Affiliate, int(aid)); a.status = "suspended" if w == "s" else "approved"; await audit(s, c.from_user.id, "affiliate.status", aid, {"to": a.status})
+    await afv(c)
+class AF(StatesGroup): val = State()
+AFL = {"aff_miles": "milestones as qualified:total reward, like 50:500, 100:1000, 250:3000, 500:10000 (rewards are totals, not added together)", "aff_hold": "review period in hours (0 to 168)", "aff_reward": "extra reward text shown to affiliates"}
+@xr.callback_query(F.data == "afs")
+async def afs(c: CallbackQuery):
+    if not await need(c, "affiliate.manage"): return
+    async with Session() as s: cf = await acfg(s)
+    ms = "\n".join(f"• {ct:,} qualified → ₦{rw:,} total" for ct, rw in miles_of(cf))
+    await show(c, f"⚙️ <b>Affiliate settings</b>\n{ms}\n\nReview period: {cf['aff_hold']} hours\nExtra text: {esc(cf['aff_reward']) or 'none'}", kb([[("🏁 Milestones", "afk:aff_miles"), ("⏳ Review hours", "afk:aff_hold")], [("🎁 Extra text", "afk:aff_reward")], [("⬅️ Back", "aaf")]]))
+@xr.callback_query(F.data.startswith("afk:"))
+async def afk(c: CallbackQuery, state: FSMContext):
+    if not await need(c, "affiliate.manage"): return
+    await state.update_data(key=c.data[4:]); await state.set_state(AF.val); await c.message.answer(f"Send the new {AFL[c.data[4:]]}."); await c.answer()
+@xr.message(AF.val, F.text)
+async def af_val(m: Message, state: FSMContext):
+    d = await state.get_data(); k = d["key"]; v = m.text.strip()
+    if k == "aff_miles" and not parse_miles(v): return await m.answer("Use the format 50:500, 100:1000, 250:3000 (counts rising, rewards never falling).")
+    if k == "aff_hold" and (not v.isdigit() or int(v) > 168): return await m.answer("Send a whole number from 0 to 168.")
+    async with Session() as s, s.begin():
+        if not await can(s, m.from_user.id, "affiliate.manage"): return await m.answer("Access denied")
+        r = await s.get(Setting, k)
+        if r: r.value = v[:300]
+        else: s.add(Setting(key=k, value=v[:300]))
+        await audit(s, m.from_user.id, "affiliate.setting", k)
+    await state.clear(); await m.answer("Saved.", reply_markup=kb([[("⚙️ Affiliate settings", "afs")]]))
+
+async def affiliate_job():
+    """Runs every few minutes: congratulates affiliates at each milestone and nudges them when they are close."""
+    async with Session() as s:
+        cf = await acfg(s); pairs = miles_of(cf); cut = now() - timedelta(hours=int(cf["aff_hold"]))
+        cnt = dict((await s.execute(select(Referral.affiliate_id, func.count()).where(Referral.valid_at <= cut).group_by(Referral.affiliate_id))).all())
+        affs = (await s.scalars(select(Affiliate).where(Affiliate.status == "approved"))).all()
+    for a in affs:
+        n = cnt.get(a.tg_id, 0); reached = max([ct for ct, _ in pairs if n >= ct], default=0)
+        if reached > a.last_milestone:
+            async with Session() as s, s.begin():
+                await s.execute(update(Affiliate).where(Affiliate.tg_id == a.tg_id).values(last_milestone=reached)); bal = earned_for(pairs, n) - await paid_out(s, a.tg_id)
+            await safe_send(bot, a.tg_id, text=f"🎉 Congratulations! You reached {reached:,} qualified referrals. Your total reward is now ₦{earned_for(pairs, n):,}.")
+            await safe_send(bot, settings.owner_id, text=f"💸 Affiliate milestone: {a.tg_id} reached {reached} qualified referrals. Balance due ₦{bal:,}.", reply_markup=kb([[("Open", f"afv:{a.tg_id}")]]))
+            continue
+        nxt = next((ct for ct, _ in pairs if n < ct), None)
+        if nxt and nxt - n <= 10 and a.nudged < nxt:
+            async with Session() as s, s.begin(): await s.execute(update(Affiliate).where(Affiliate.tg_id == a.tg_id).values(nudged=nxt))
+            await safe_send(bot, a.tg_id, text=f"🔥 You are just {nxt - n} qualified referrals away from your next reward!")
