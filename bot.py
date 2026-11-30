@@ -594,7 +594,7 @@ async def pe_val(m: Message, state: FSMContext):
 GROUPS = [("📦 Store", "ag:store", {"products.view", "products.create", "categories.manage"}), ("🏆 Events", "ag:events", {"tournaments.manage"}),
           ("⚔️ 1v1", "ag:arena", {"arena.manage"}), ("👥 People", "ag:people", {"moderators.manage", "announcements.send", "users.manage"}),
           ("📊 Reports", "ag:reports", {"analytics.view", "audit.view"}),
-          ("⚙️ Settings", "ag:settings", {"settings.edit", "bank.edit", "pages.manage", "features.toggle", "backup.manage", "stakes.settings"})]
+          ("⚙️ Settings", "ag:settings", {"settings.edit", "bank.edit", "pages.manage", "features.toggle", "backup.manage", "stakes.settings", "partner.manage"})]
 SUB = {"store": ("📦 Store", [("📦 Products", "aprod", "products.view"), ("➕ New product", "anew", "products.create"), ("🗂 Categories", "acat", "categories.manage")]),
        "events": ("🏆 Events", [("🏆 Tournaments", "atour", "tournaments.manage")]),
        "arena": ("⚔️ 1v1", [("🔎 Verification", "vvl", "arena.manage"), ("📎 Evidence", "veq", "arena.manage"), ("⚖️ Disputes", "vq", "arena.manage"),
@@ -603,7 +603,7 @@ SUB = {"store": ("📦 Store", [("📦 Products", "aprod", "products.view"), ("�
        "reports": ("📊 Reports", [("💰 Sales & profit", "rpt", "analytics.view"), ("🧾 Expenses", "aexp", "analytics.view"), ("📊 Overview", "aover", "analytics.view"), ("🧾 Audit log", "aaud", "audit.view")]),
        "settings": ("⚙️ Settings", [("🏦 Bank details", "abank", "bank.edit"), ("📜 Terms", "aterms", "bank.edit"), ("👋 Welcome", "awel", "settings.edit"),
                                     ("🛠 Maintenance", "amaint", "settings.edit"), ("🧩 Custom pages", "apg", "pages.manage"), ("🎚 Features", "afeat", "features.toggle"),
-                                    ("⚔️ 1v1 money", "asm", "stakes.settings"), ("💾 Backup", "abk", "backup.manage")])}
+                                    ("⚔️ 1v1 money", "asm", "stakes.settings"), ("🤝 Partner split", "apsplit", "partner.manage"), ("💾 Backup", "abk", "backup.manage")])}
 async def admin_kb(p):
     async with Session() as s:
         pay = (await s.scalar(select(func.count()).select_from(Order).where(Order.status.in_(["PAYMENT_SUBMITTED", "UNDER_REVIEW"])))) \
@@ -612,6 +612,7 @@ async def admin_kb(p):
     bd = lambda n: f" ({n})" if n else ""
     rows = []
     if "payments.review" in p: rows.append([(f"💳 Payments{bd(pay)}", "apay")])
+    if "partner.view" in p: rows.append([("💼 My earnings", "myearn")])
     if "arena.manage" in p: rows.append([(f"⚔️ 1v1 disputes{bd(dis)}", "vq")])
     g = [(l, cb) for l, cb, req in GROUPS if p & req]
     rows += [g[i:i + 2] for i in range(0, len(g), 2)]

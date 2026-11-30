@@ -166,6 +166,13 @@ class Expense(Base):
     by: Mapped[int | None] = mapped_column(BigInteger)
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
+class PartnerPayout(Base):
+    __tablename__ = "partner_payouts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    amount: Mapped[int] = mapped_column(Integer)
+    by: Mapped[int | None] = mapped_column(BigInteger)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
 class TResult(Base):
     __tablename__ = "tournament_results"
     tournament_id: Mapped[int] = mapped_column(primary_key=True)
@@ -197,7 +204,7 @@ engine = create_async_engine(urlunsplit(_u._replace(query="")), pool_pre_ping=Tr
 Session = async_sessionmaker(engine, expire_on_commit=False)
 
 FEATURES = [("favourites","Favourites"),("featured","Featured products"),("new_arrivals","New arrivals"),
-            ("support","Customer support"),("tournaments","Tournaments"),("arena_1v1","1v1 challenges")]
+            ("support","Customer support"),("tournaments","Tournaments"),("arena_1v1","1v1 challenges"),("creator_promo","Creator promotions (coming soon)")]
 
 async def init_db():
     async with engine.begin() as c:
@@ -245,7 +252,7 @@ async def init_db():
     async with Session() as s, s.begin():
         for k, l in FEATURES:
             if not await s.get(Feature, k):
-                s.add(Feature(key=k, label=l, enabled=k not in ("tournaments","arena_1v1")))
+                s.add(Feature(key=k, label=l, enabled=k not in ("tournaments","arena_1v1","creator_promo")))
         if not (await s.scalars(select(Category).limit(1))).first():
             s.add_all([Category(name="Gaming Gear"), Category(name="Gaming Services")])
         if not await s.get(Setting, "terms"):

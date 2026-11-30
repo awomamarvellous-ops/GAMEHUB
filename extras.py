@@ -287,3 +287,83 @@ async def rg_val(m: Message, state: FSMContext):
         if not await can(s, m.from_user.id, "categories.manage"): return await m.answer("Access denied")
         x = await s.get(Category, d["cid"]); x.ranges = val; await audit(s, m.from_user.id, "category.ranges", d["cid"], {"ranges": val})
     await state.clear(); await m.answer("Saved. Customers now see these price filters in that category.", reply_markup=kb([[("🗂 Categories", "acat")]]))
+
+# ================= partner profit share (owner 60% / partner 40% by default) =================
+EPOCH = datetime(2000, 1, 1, tzinfo=LAGOS)
+class PS(StatesGroup): pid = State(); pct = State(); pay = State()
+async def calc(s, start):
+    async def one(q): return (await s.execute(q)).one()
+    sn, sr, sc_ = await one(select(func.count(), func.coalesce(func.sum(Order.amount), 0), func.coalesce(func.sum(Order.cost), 0)).where(Order.status == "COMPLETED", Order.currency == "NGN", Order.updated_at >= start))
+    tr = await one(select(func.count(), func.coalesce(func.sum(TEntry.amount), 0)).where(TEntry.status == "confirmed", TEntry.amount > 0, TEntry.created_at >= start))
+    tcost = await s.scalar(select(func.coalesce(func.sum(Tournament.cost), 0)).where(Tournament.created_at >= start))
+    fee = await s.scalar(select(func.coalesce(func.sum(Match.fee), 0)).where(Match.status == "COMPLETED", Match.stake > 0, Match.created_at >= start))
+    exp = await s.scalar(select(func.coalesce(func.sum(Expense.amount), 0)).where(Expense.at >= start))
+    rev = sr + tr[1] + fee; cost = sc_ + tcost + exp
+    return {"rev": rev, "cost": cost, "profit": rev - cost}
+async def pnums(s):
+    pid = await s.get(Setting, "partner_id"); pc = await s.get(Setting, "partner_pct")
+    pid = int(pid.value) if pid else None; pct = int(pc.value) if pc else 40
+    profit = (await calc(s, EPOCH))["profit"]; pool = max(profit, 0)       # a loss is not shared out as a debt
+    earned = pool * pct // 100
+    paid = await s.scalar(select(func.coalesce(func.sum(PartnerPayout.amount), 0)))
+    return pid, pct, profit, earned, paid, earned - paid, pool - earned
+@xr.callback_query(F.data == "myearn")
+async def myearn(c: CallbackQuery):
+    if not await need(c, "partner.view"): return
+    async with Session() as s:
+        pid, pct, profit, earned, paid, bal, _ = await pnums(s)
+        today = await calc(s, datetime.now(LAGOS).replace(hour=0, minute=0, second=0, microsecond=0)); m30 = await calc(s, datetime.now(LAGOS) - timedelta(days=30))
+    sh = lambda p: n_(max(p, 0) * pct // 100)
+    await show(c, f"💼 <b>My earnings</b>\nYour share: <b>{pct}%</b> of net profit\n\n💰 <b>Balance: {n_(bal)}</b>\nEarned so far: {n_(earned)}\nPaid to you: {n_(paid)}\n\n"
+                  f"Today: profit {n_(today['profit'])} → your share {sh(today['profit'])}\nLast 30 days: profit {n_(m30['profit'])} → your share {sh(m30['profit'])}\nAll time: profit {n_(profit)}"
+                  + ("\n\n<i>No profit to share yet.</i>" if profit <= 0 else "") + "\n\n<i>Profit = sales and fees minus costs and expenses recorded by the owner.</i>", kb([[("🔄 Refresh", "myearn")], [("⬅️ Back", "adm")]]))
+@xr.callback_query(F.data == "apsplit")
+async def apsplit(c: CallbackQuery):
+    if not await need(c, "partner.manage"): return
+    async with Session() as s:
+        pid, pct, profit, earned, paid, bal, mine = await pnums(s)
+        who = await s.get(User, pid) if pid else None
+    await show(c, f"🤝 <b>Partner split</b>\nPartner: {esc((who.name or '') if who else 'not set')} {f'(<code>{pid}</code>)' if pid else ''}\nShares: partner <b>{pct}%</b> · you <b>{100 - pct}%</b>\n\n"
+                  f"All-time net profit: {n_(profit)}\nYour share: {n_(mine)}\nPartner earned: {n_(earned)} · paid out: {n_(paid)} · <b>balance {n_(bal)}</b>",
+               kb([[("👤 Set partner", "apsid"), ("% Set share", "apspct")], [("💸 Record payout to partner", "apspay")], [("⬅️ Back", "ag:settings")]]))
+@xr.callback_query(F.data.in_({"apsid", "apspct", "apspay"}))
+async def aps_ask(c: CallbackQuery, state: FSMContext):
+    if not await need(c, "partner.manage"): return
+    k = c.data[3:]; await state.set_state({"id": PS.pid, "pct": PS.pct, "pay": PS.pay}[k])
+    await c.message.answer({"id": "Send the partner's numeric Telegram ID. They must have started the bot.", "pct": "Partner's share in percent (1 to 99). Example: 40", "pay": "How much (₦) did you pay the partner?"}[k]); await c.answer()
+@xr.message(PS.pid, F.text)
+async def ps_pid(m: Message, state: FSMContext):
+    t = m.text.strip()
+    async with Session() as s, s.begin():
+        if not await can(s, m.from_user.id, "partner.manage"): return await m.answer("Access denied")
+        if not t.isdigit() or int(t) == settings.owner_id or not await s.get(User, int(t)): return await m.answer("That ID is not valid, or that person has not started the bot.")
+        row = await s.get(Setting, "partner_id")
+        if row: row.value = t
+        else: s.add(Setting(key="partner_id", value=t))
+        pc = await s.get(Setting, "partner_pct")
+        if not pc: s.add(Setting(key="partner_pct", value="40"))
+        await audit(s, m.from_user.id, "partner.set", t)
+    await state.clear(); await safe_send(bot, int(t), text="🤝 You are now set up as a GAMEHUB partner. Open ⚙️ Admin, then 💼 My earnings, to see your share.")
+    await m.answer("Partner saved.", reply_markup=kb([[("🤝 Partner split", "apsplit")]]))
+@xr.message(PS.pct, F.text)
+async def ps_pct(m: Message, state: FSMContext):
+    if not m.text.isdigit() or not 1 <= int(m.text) <= 99: return await m.answer("Send a number from 1 to 99.")
+    async with Session() as s, s.begin():
+        if not await can(s, m.from_user.id, "partner.manage"): return await m.answer("Access denied")
+        row = await s.get(Setting, "partner_pct")
+        if row: row.value = m.text
+        else: s.add(Setting(key="partner_pct", value=m.text))
+        await audit(s, m.from_user.id, "partner.pct", detail={"pct": m.text})
+    await state.clear(); await m.answer("Saved.", reply_markup=kb([[("🤝 Partner split", "apsplit")]]))
+@xr.message(PS.pay, F.text)
+async def ps_pay(m: Message, state: FSMContext):
+    if not m.text.isdigit() or int(m.text) <= 0: return await m.answer("Send a whole number above zero.")
+    amt = int(m.text)
+    async with Session() as s, s.begin():
+        if not await can(s, m.from_user.id, "partner.manage"): return await m.answer("Access denied")
+        pid, _, _, _, _, bal, _ = await pnums(s)
+        if amt > bal: return await m.answer(f"That is more than the partner's balance ({n_(bal)}).")
+        s.add(PartnerPayout(amount=amt, by=m.from_user.id)); await audit(s, m.from_user.id, "partner.payout", pid, {"amount": amt})
+    await state.clear()
+    if pid: await safe_send(bot, pid, text=f"💸 A payout of {n_(amt)} was recorded for you.")
+    await m.answer("Recorded. The partner's balance is reduced.", reply_markup=kb([[("🤝 Partner split", "apsplit")]]))
