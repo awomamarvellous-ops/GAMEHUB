@@ -97,7 +97,13 @@ class TEntry(Base):
     __tablename__ = "tournament_entries"
     tournament_id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
-    charge_id: Mapped[str | None] = mapped_column(String(120))        # Stars payment id, used for refunds
+    charge_id: Mapped[str | None] = mapped_column(String(120))
+    status: Mapped[str] = mapped_column(String(12), default="confirmed")   # pending | submitted | confirmed
+    amount: Mapped[int] = mapped_column(Integer, default=0)                # Naira
+    pay_ref: Mapped[str | None] = mapped_column(String(80), unique=True)
+    receipt_id: Mapped[str | None] = mapped_column(String(300))
+    reviewed_by: Mapped[int | None] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 class Page(Base):
     __tablename__ = "pages"
@@ -107,6 +113,37 @@ class Page(Base):
     photo_id: Mapped[str | None] = mapped_column(String(300))
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     sort: Mapped[int] = mapped_column(Integer, default=0)
+
+class Player(Base):
+    __tablename__ = "players"
+    tg_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    ff_uid: Mapped[str] = mapped_column(String(20))
+
+class Match(Base):
+    __tablename__ = "matches"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(String(8), unique=True)
+    a_id: Mapped[int] = mapped_column(BigInteger)
+    b_id: Mapped[int | None] = mapped_column(BigInteger)
+    a_uid: Mapped[str | None] = mapped_column(String(20))
+    b_uid: Mapped[str | None] = mapped_column(String(20))
+    rules: Mapped[str] = mapped_column(String(300))
+    status: Mapped[str] = mapped_column(String(12), default="OPEN")
+    a_ok: Mapped[bool] = mapped_column(Boolean, default=False)
+    b_ok: Mapped[bool] = mapped_column(Boolean, default=False)
+    a_claim: Mapped[str | None] = mapped_column(String(1))
+    b_claim: Mapped[str | None] = mapped_column(String(1))
+    winner_id: Mapped[int | None] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class Evidence(Base):
+    __tablename__ = "evidence"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    match_id: Mapped[int] = mapped_column(Integer)
+    user_id: Mapped[int] = mapped_column(BigInteger)
+    file_id: Mapped[str] = mapped_column(String(300))
+    kind: Mapped[str] = mapped_column(String(10))
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 class Audit(Base):
     __tablename__ = "audit_logs"
@@ -132,7 +169,14 @@ async def init_db():
         for q in ("ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS fee INTEGER DEFAULT 0",
                   "ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS prize TEXT",
                   "ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS flyer_id VARCHAR(300)",
-                  "ALTER TABLE tournament_entries ADD COLUMN IF NOT EXISTS charge_id VARCHAR(120)"):
+                  "ALTER TABLE tournament_entries ADD COLUMN IF NOT EXISTS charge_id VARCHAR(120)",
+                  "ALTER TABLE tournament_entries ADD COLUMN IF NOT EXISTS status VARCHAR(12) DEFAULT 'confirmed'",
+                  "ALTER TABLE tournament_entries ADD COLUMN IF NOT EXISTS amount INTEGER DEFAULT 0",
+                  "ALTER TABLE tournament_entries ADD COLUMN IF NOT EXISTS pay_ref VARCHAR(80)",
+                  "ALTER TABLE tournament_entries ADD COLUMN IF NOT EXISTS receipt_id VARCHAR(300)",
+                  "ALTER TABLE tournament_entries ADD COLUMN IF NOT EXISTS reviewed_by BIGINT",
+                  "ALTER TABLE tournament_entries ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT now()",
+                  "CREATE UNIQUE INDEX IF NOT EXISTS ix_tentry_payref ON tournament_entries(pay_ref)"):
             await c.execute(text(q))          # upgrades tables created by an earlier version
         # audit log is append-only at database level
         await c.execute(text("""CREATE OR REPLACE FUNCTION audit_block() RETURNS trigger AS $$

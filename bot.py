@@ -10,7 +10,7 @@ from aiogram.fsm.storage.redis import RedisStorage
 import logging
 from aiogram.types import (ErrorEvent, CallbackQuery, Message, InlineKeyboardButton as B, InlineKeyboardMarkup as M,
                            LabeledPrice, PreCheckoutQuery)
-from sqlalchemy import select, delete, func
+from sqlalchemy import select, delete, func, update
 from sqlalchemy.exc import IntegrityError
 from config import settings
 from db import *
@@ -61,18 +61,14 @@ async def home_kb(uid):
     async with Session() as s:
         p = await perms_of(s, uid)
         on = {f.key: f.enabled for f in (await s.scalars(select(Feature))).all()}
-        pages = (await s.scalars(select(Page).where(Page.active).order_by(Page.sort, Page.id))).all()
-    items = [("🛍 Marketplace", "mk")]
-    if on.get("featured"): items.append(("⭐ Featured", "feat"))
-    if on.get("new_arrivals"): items.append(("🆕 New arrivals", "new"))
+    items = [("🛍 Shop", "mk")]
     if on.get("tournaments"): items.append(("🏆 Tournaments", "tour"))
+    if on.get("arena_1v1"): items.append(("⚔️ 1v1 Arena", "v1"))
     items.append(("📦 My orders", "my"))
-    if on.get("favourites"): items.append(("❤️ Favourites", "favs"))
-    items += [(pg.title, f"pg:{pg.id}") for pg in pages]
     if on.get("support"): items.append(("💬 Support", "sup"))
-    items.append(("📜 Terms", "terms"))
+    items.append(("➕ More", "more"))
     rows = [items[i:i + 2] for i in range(0, len(items), 2)]
-    if p: rows.append([("⚙️ Admin panel", "adm")])
+    if p: rows.append([("⚙️ Admin", "adm")])
     return kb(rows)
 async def feature_on(s, k): f = await s.get(Feature, k); return bool(f and f.enabled)
 
@@ -102,13 +98,20 @@ async def terms(c: CallbackQuery):
     await show(c, t.value if t else "Terms are not set yet.", kb([[("⬅️ Back","home")]]))
 @r.callback_query(F.data == "mk")
 async def mk(c: CallbackQuery):
-    async with Session() as s: cats = (await s.scalars(select(Category).where(Category.active))).all()
-    await show(c, "Choose a category", kb([[(x.name, f"c:{x.id}")] for x in cats] + [[("⬅️ Back","home")]]))
+    async with Session() as s:
+        cats = (await s.scalars(select(Category).where(Category.active))).all()
+        on = {f.key: f.enabled for f in (await s.scalars(select(Feature))).all()}
+    items = [(x.name, f"c:{x.id}") for x in cats]
+    rows = [items[i:i + 2] for i in range(0, len(items), 2)]
+    sub = [b for b in [("⭐ Featured", "feat") if on.get("featured") else None, ("🆕 New", "new") if on.get("new_arrivals") else None,
+                       ("❤️ Saved", "favs") if on.get("favourites") else None] if b]
+    if sub: rows.append(sub)
+    await show(c, "🛍 <b>Shop</b>\nPick a category" if cats else "🛍 <b>Shop</b>\nNo categories yet.", kb(rows + [[("⬅️ Back", "home")]]))
 
 async def plist(c, title, q):
     async with Session() as s: ps = (await s.scalars(q.where(Product.status == "published").limit(30))).all()
     rows = [[(f"{p.name} · {money(p.price,'NGN' if p.method=='bank' else 'XTR')}", f"p:{p.id}")] for p in ps]
-    await show(c, title if ps else "Nothing here yet.", kb(rows + [[("⬅️ Back","home")]]))
+    await show(c, title if ps else "Nothing here yet.", kb(rows + [[("⬅️ Back","mk")]]))
 @r.callback_query(F.data.startswith("c:"))
 async def cat(c: CallbackQuery): await plist(c, "Products", select(Product).where(Product.category_id == int(c.data[2:])))
 @r.callback_query(F.data == "feat")
@@ -253,8 +256,11 @@ async def need(c, perm):
 @r.callback_query(F.data == "apay")
 async def apay(c: CallbackQuery):
     if not await need(c, "payments.review"): return
-    async with Session() as s: os_ = (await s.scalars(select(Order).where(Order.status.in_(["PAYMENT_SUBMITTED","UNDER_REVIEW"])).order_by(Order.id))).all()
-    await show(c, "Payments waiting" if os_ else "Nothing waiting.", kb([[(f"{o.ref} · {money(o.amount,o.currency)}", f"ao:{o.id}")] for o in os_]))
+    async with Session() as s:
+        os_ = (await s.scalars(select(Order).where(Order.status.in_(["PAYMENT_SUBMITTED", "UNDER_REVIEW"])).order_by(Order.id))).all()
+        es = (await s.execute(select(TEntry, Tournament.name).join(Tournament, Tournament.id == TEntry.tournament_id).where(TEntry.status == "submitted"))).all()
+    rows = [[(f"{o.ref} · {money(o.amount, o.currency)}", f"ao:{o.id}")] for o in os_] + [[(f"🏆 {nm} · ₦{e.amount:,}", f"te:{e.tournament_id}:{e.user_id}")] for e, nm in es]
+    await show(c, "💳 <b>Payments waiting</b>" if rows else "💳 Nothing waiting.", kb(rows + [[("⬅️ Back", "adm")]]))
 @r.callback_query(F.data.startswith("ao:"))
 async def ao(c: CallbackQuery):
     if not await need(c, "payments.review"): return
@@ -526,34 +532,47 @@ async def pe_val(m: Message, state: FSMContext):
     await state.clear(); await m.answer("Updated. Existing orders keep their original price.")
 
 # ================= v2: admin panel, tournaments, category/product delete, overview, broadcast =================
-def admin_rows(p):
+GROUPS = [("📦 Store", "ag:store", {"products.view", "products.create", "categories.manage"}), ("🏆 Events", "ag:events", {"tournaments.manage"}),
+          ("👥 People", "ag:people", {"moderators.manage", "announcements.send"}), ("📊 Reports", "ag:reports", {"analytics.view", "audit.view"}),
+          ("⚙️ Settings", "ag:settings", {"settings.edit", "bank.edit", "pages.manage", "features.toggle"})]
+SUB = {"store": ("📦 Store", [("📦 Products", "aprod", "products.view"), ("➕ New product", "anew", "products.create"), ("🗂 Categories", "acat", "categories.manage")]),
+       "events": ("🏆 Events", [("🏆 Tournaments", "atour", "tournaments.manage")]),
+       "people": ("👥 People", [("👮 Moderators", "amod", "moderators.manage"), ("📣 Broadcast", "abc", "announcements.send")]),
+       "reports": ("📊 Reports", [("📊 Overview", "aover", "analytics.view"), ("🧾 Audit log", "aaud", "audit.view")]),
+       "settings": ("⚙️ Settings", [("🏦 Bank details", "abank", "bank.edit"), ("📜 Terms", "aterms", "bank.edit"), ("👋 Welcome", "awel", "settings.edit"),
+                                    ("🛠 Maintenance", "amaint", "settings.edit"), ("🧩 Custom pages", "apg", "pages.manage"), ("🎚 Features", "afeat", "features.toggle")])}
+async def admin_kb(p):
+    async with Session() as s:
+        pay = (await s.scalar(select(func.count()).select_from(Order).where(Order.status.in_(["PAYMENT_SUBMITTED", "UNDER_REVIEW"])))) \
+            + (await s.scalar(select(func.count()).select_from(TEntry).where(TEntry.status == "submitted")))
+        dis = await s.scalar(select(func.count()).select_from(Match).where(Match.status == "DISPUTED"))
+    bd = lambda n: f" ({n})" if n else ""
     rows = []
-    if "payments.review" in p: rows.append([("💳 Payments", "apay")])
-    if p & {"products.view", "products.create"}: rows.append([("📦 Products", "aprod"), ("➕ New product", "anew")])
-    if "categories.manage" in p: rows.append([("🗂 Categories", "acat")])
-    if "tournaments.manage" in p: rows.append([("🏆 Tournaments", "atour")])
-    if "moderators.manage" in p: rows.append([("👮 Moderators", "amod"), ("🎚 Features", "afeat")])
-    if "analytics.view" in p: rows.append([("📊 Overview", "aover")])
-    if "announcements.send" in p: rows.append([("📣 Broadcast", "abc")])
-    if "pages.manage" in p: rows.append([("🧩 Custom pages", "apg")])
-    if "settings.edit" in p: rows.append([("👋 Welcome message", "awel")])
-    if "bank.edit" in p: rows.append([("🏦 Bank details", "abank"), ("📜 Terms", "aterms")])
-    if "settings.edit" in p: rows.append([("🛠 Maintenance on/off", "amaint")])
-    if "audit.view" in p: rows.append([("🧾 Audit log", "aaud")])
+    if "payments.review" in p: rows.append([(f"💳 Payments{bd(pay)}", "apay")])
+    if "arena.manage" in p: rows.append([(f"⚔️ 1v1 disputes{bd(dis)}", "vq")])
+    g = [(l, cb) for l, cb, req in GROUPS if p & req]
+    rows += [g[i:i + 2] for i in range(0, len(g), 2)]
     rows.append([("⬅️ Main menu", "home")])
-    return rows
+    return kb(rows)
 @r.message(Command("admin"))
 async def admin(m: Message, state: FSMContext):
     await state.clear()
     async with Session() as s: p = await perms_of(s, m.from_user.id)
     if not p: return await m.answer("Access denied.")
-    await m.answer("<b>⚙️ Admin panel</b>", reply_markup=kb(admin_rows(p)))
+    await m.answer("<b>⚙️ Admin</b>", reply_markup=await admin_kb(p))
 @r.callback_query(F.data == "adm")
 async def adm(c: CallbackQuery, state: FSMContext):
     await state.clear()
     async with Session() as s: p = await perms_of(s, c.from_user.id)
     if not p: return await c.answer("Access denied", show_alert=True)
-    await show(c, "<b>⚙️ Admin panel</b>", kb(admin_rows(p)))
+    await show(c, "<b>⚙️ Admin</b>", await admin_kb(p))
+@r.callback_query(F.data.startswith("ag:"))
+async def ag(c: CallbackQuery):
+    async with Session() as s: p = await perms_of(s, c.from_user.id)
+    title, defs = SUB.get(c.data[3:], ("", []))
+    items = [(l, cb) for l, cb, req in defs if req in p]
+    if not items: return await c.answer("Access denied", show_alert=True)
+    await show(c, f"<b>{title}</b>", kb([items[i:i + 2] for i in range(0, len(items), 2)] + [[("⬅️ Back", "adm")]]))
 
 # ---- categories: manage / rename / delete
 @r.callback_query(F.data.startswith("cm:"))
@@ -663,30 +682,29 @@ async def view(c, text, mk, photo=None):
 @r.callback_query(F.data.startswith(("tv:", "tj:", "tl:")))      # all three prefixes are 3 characters
 async def tv(c: CallbackQuery):
     act, tid, uid = c.data[:2], int(c.data[3:]), c.from_user.id
-    invoice = False
     async with Session() as s, s.begin():
         t = await s.get(Tournament, tid)
         if not t or t.status != "open": return await c.answer("This tournament is closed.", show_alert=True)
         n = await s.scalar(select(func.count()).select_from(TEntry).where(TEntry.tournament_id == tid))
-        joined = await s.get(TEntry, (tid, uid))
-        if act == "tj" and not joined:
+        e = await s.get(TEntry, (tid, uid))
+        if act == "tj" and not e:
             if n >= t.slots: return await c.answer("Sorry, it is full.", show_alert=True)
-            if t.fee > 0: invoice = True
-            else: s.add(TEntry(tournament_id=tid, user_id=uid)); n += 1; joined = True
-        elif act == "tl" and joined and t.fee == 0:
-            await s.delete(joined); n -= 1; joined = None
-    if invoice:
-        await bot.send_invoice(uid, title=t.name[:32], description=f"Entry fee for {t.name}"[:250], payload=f"T-{tid}-{uid}",
-                               currency="XTR", prices=[LabeledPrice(label="Entry fee", amount=t.fee)], provider_token="")
-        return await c.answer("Pay the entry fee to finish registering.")
-    text = (f"🏆 <b>{esc(t.name)}</b>\n{esc(t.description or '')}\n\n"
-            + (f"🎁 <b>Prizes:</b> {esc(t.prize)}\n" if t.prize else "")
-            + f"💰 <b>Entry:</b> {str(t.fee) + ' ★' if t.fee else 'Free'}\n🗓 {esc(t.starts or 'TBA')}\n👥 {n}/{t.slots} registered"
-            + ("\n\n✅ You are registered. Room details will be sent here before the start." if joined else ""))
-    if joined: rows = [[("Leave", f"tl:{tid}")]] if t.fee == 0 else []
-    elif n < t.slots: rows = [[(f"✅ Join · {t.fee} ★" if t.fee else "✅ Join · free", f"tj:{tid}")]]
-    else: rows = [[("Full", "tour")]]
-    await view(c, text, kb(rows + [[("⬅️ Back", "tour")]]), t.flyer_id)
+            e = TEntry(tournament_id=tid, user_id=uid, status="pending" if t.fee > 0 else "confirmed", amount=t.fee); s.add(e); n += 1
+        elif act == "tl" and e and (e.status == "pending" or (e.status == "confirmed" and t.fee == 0)):
+            await s.delete(e); n -= 1; e = None
+        bank = await s.get(Setting, "bank")
+    st = e.status if e else None
+    head = (f"🏆 <b>{esc(t.name)}</b>\n{esc(t.description or '')}\n\n" + (f"🎁 <b>Prizes:</b> {esc(t.prize)}\n" if t.prize else "")
+            + f"💰 <b>Entry:</b> {'₦' + format(t.fee, ',') if t.fee else 'Free'}\n🗓 {esc(t.starts or 'TBA')}\n👥 {n}/{t.slots} registered")
+    if st == "pending":
+        body = (f"\n\n💳 <b>Pay ₦{t.fee:,}</b> to:\n{esc(bank.value if bank else 'Bank details not set. Contact support.')}\nNarration: <b>GH-T{tid}-{uid}</b>\n"
+                "Then tap “I have paid”. Your slot is held for 3 hours.")
+        rows = [[("✅ I have paid", f"tp:{tid}")], [("Cancel registration", f"tl:{tid}")]]
+    elif st == "submitted": body, rows = "\n\n⏳ Payment submitted. A person will verify it against the bank record.", []
+    elif st == "confirmed": body, rows = "\n\n✅ You are registered. Room details will be sent here before the start.", ([[("Leave", f"tl:{tid}")]] if t.fee == 0 else [])
+    elif n < t.slots: body, rows = "", [[(f"✅ Join · ₦{t.fee:,}" if t.fee else "✅ Join · free", f"tj:{tid}")]]
+    else: body, rows = "\n\n🚫 Full", []
+    await view(c, head + body, kb(rows + [[("⬅️ Back", "tour")]]), t.flyer_id)
 
 # ---- tournaments (admin)
 class NT(StatesGroup): name = State(); desc = State(); starts = State(); slots = State(); fee = State(); prize = State(); flyer = State()
@@ -713,7 +731,7 @@ async def nt3(m: Message, state: FSMContext):
 async def nt4(m: Message, state: FSMContext):
     if not m.text.isdigit() or int(m.text) < 1: return await m.answer("Send a number, like 32.")
     await state.update_data(slots=int(m.text)); await state.set_state(NT.fee)
-    await m.answer("Entry fee in Telegram Stars? Send 0 for free entry.\n(Telegram requires Stars for paid digital entries inside bots.)")
+    await m.answer("Entry fee in Naira (₦)? Send 0 for free entry.")
 @r.message(NT.fee, F.text)
 async def nt5(m: Message, state: FSMContext):
     if not m.text.isdigit(): return await m.answer("Send a whole number, like 100, or 0 for free.")
@@ -752,13 +770,14 @@ async def tst(c: CallbackQuery):
 async def tpl(c: CallbackQuery):
     if not await need(c, "tournaments.manage"): return
     async with Session() as s:
-        rows = (await s.execute(select(User.name, User.username, User.tg_id).join(TEntry, TEntry.user_id == User.tg_id)
+        rows = (await s.execute(select(User.name, User.username, User.tg_id, TEntry.status).join(TEntry, TEntry.user_id == User.tg_id)
                                 .where(TEntry.tournament_id == int(c.data[4:])).limit(100))).all()
-    await c.message.answer("\n".join(f"{i+1}. {esc(n or '')} {('@' + u) if u else ''} <code>{t}</code>" for i, (n, u, t) in enumerate(rows)) or "No players yet."); await c.answer()
+    ic = {"confirmed": "✅", "submitted": "⏳", "pending": "🕓"}
+    await c.message.answer("\n".join(f"{ic.get(st, '')} {i+1}. {esc(n or '')} {('@' + u) if u else ''} <code>{t}</code>" for i, (n, u, t, st) in enumerate(rows)) or "No players yet."); await c.answer()
 @r.callback_query(F.data.startswith("tdl:"))
 async def tdl(c: CallbackQuery):
     if not await need(c, "tournaments.manage"): return
-    await c.message.answer("Delete this tournament and its registrations?", reply_markup=kb([[("Yes, delete", f"tdy:{c.data[4:]}"), ("Cancel", "adm")]])); await c.answer()
+    await c.message.answer("Delete this tournament and its registrations? Players who already paid must be refunded by you manually.", reply_markup=kb([[("Yes, delete", f"tdy:{c.data[4:]}"), ("Cancel", "adm")]])); await c.answer()
 @r.callback_query(F.data.startswith("tdy:"))
 async def tdy(c: CallbackQuery):
     if not await need(c, "tournaments.manage"): return
@@ -799,7 +818,7 @@ async def tm_send(m: Message, state: FSMContext):
     d = await state.get_data()
     async with Session() as s, s.begin():
         if not await can(s, m.from_user.id, "tournaments.manage"): return await m.answer("Access denied")
-        t = await s.get(Tournament, d["tid"]); ids = list(await s.scalars(select(TEntry.user_id).where(TEntry.tournament_id == d["tid"])))
+        t = await s.get(Tournament, d["tid"]); ids = list(await s.scalars(select(TEntry.user_id).where(TEntry.tournament_id == d["tid"], TEntry.status == "confirmed")))
         await audit(s, m.from_user.id, "tournament.message", d["tid"], {"n": len(ids)})
     await state.clear(); await m.answer(f"Sending to {len(ids)} players...")
     asyncio.create_task(_bc(ids, f"{t.name}\n\n{m.text}", m.from_user.id))
@@ -897,3 +916,75 @@ async def apd(c: CallbackQuery):
     async with Session() as s, s.begin():
         await s.execute(delete(Page).where(Page.id == int(c.data[4:]))); await audit(s, c.from_user.id, "page.delete", c.data[4:])
     await c.answer("Deleted"); await apg(c)
+
+# ================= v4: More menu + tournament bank payments =================
+@r.callback_query(F.data == "more")
+async def more(c: CallbackQuery):
+    async with Session() as s:
+        on = {f.key: f.enabled for f in (await s.scalars(select(Feature))).all()}
+        pages = (await s.scalars(select(Page).where(Page.active).order_by(Page.sort, Page.id))).all()
+    items = ([("❤️ Favourites", "favs")] if on.get("favourites") else []) + [(pg.title, f"pg:{pg.id}") for pg in pages] + [("📜 Terms", "terms")]
+    await show(c, "➕ <b>More</b>", kb([items[i:i + 2] for i in range(0, len(items), 2)] + [[("⬅️ Back", "home")]]))
+
+class TP(StatesGroup): ref = State(); receipt = State()
+@r.callback_query(F.data.startswith("tp:"))
+async def tp(c: CallbackQuery, state: FSMContext):
+    await state.update_data(tid=int(c.data[3:])); await state.set_state(TP.ref)
+    await c.message.answer("Send your bank transaction reference as text."); await c.answer()
+@r.message(TP.ref, F.text)
+async def tp_ref(m: Message, state: FSMContext):
+    ref = m.text.strip().upper()
+    if len(ref) < 6: return await m.answer("That looks too short. Send the full reference.")
+    await state.update_data(pref=ref); await state.set_state(TP.receipt); await m.answer("Now send a photo or file of your receipt.")
+@r.message(TP.receipt, F.photo | F.document)
+async def tp_receipt(m: Message, state: FSMContext):
+    d = await state.get_data(); fid = m.photo[-1].file_id if m.photo else m.document.file_id
+    try:
+        async with Session() as s, s.begin():
+            e = await s.get(TEntry, (d["tid"], m.from_user.id))
+            if not e or e.status != "pending": return await m.answer("Nothing to submit for this tournament.")
+            e.status = "submitted"; e.pay_ref = d["pref"]; e.receipt_id = fid
+            await audit(s, m.from_user.id, "tournament.pay_submit", d["tid"])
+            ids = {settings.owner_id} | set(await s.scalars(select(UserPermission.tg_id).where(UserPermission.perm == "payments.review")))
+    except IntegrityError: return await m.answer("This reference was already used. Check it and send again, or contact support.")
+    await state.clear(); await m.answer("Submitted. A person will verify it against the bank record. You will be notified.")
+    for i in ids: await safe_send(bot, i, text="💳 Tournament payment submitted", reply_markup=kb([[("Open", f"te:{d['tid']}:{m.from_user.id}")]]))
+@r.callback_query(F.data.startswith("te:"))
+async def te(c: CallbackQuery):
+    if not await need(c, "payments.review"): return
+    _, tid, uid = c.data.split(":")
+    async with Session() as s:
+        e = await s.get(TEntry, (int(tid), int(uid))); t = await s.get(Tournament, int(tid)); u = await s.get(User, int(uid))
+    if not e: return await c.answer("Not found", show_alert=True)
+    rows = [[("✅ Confirm", f"tc:{tid}:{uid}"), ("❌ Reject", f"tx:{tid}:{uid}")]] if e.status == "submitted" else []
+    await c.message.answer(f"🏆 <b>{esc(t.name)}</b>\n{esc(u.name or '')} (<code>{uid}</code>)\nAmount: ₦{e.amount:,}\nReference: <code>{esc(e.pay_ref or '-')}</code>\nStatus: {e.status}\n\nA receipt is not proof. Check your bank app.", reply_markup=kb(rows))
+    if e.receipt_id:
+        try: await c.message.answer_photo(e.receipt_id)
+        except TelegramBadRequest: await c.message.answer_document(e.receipt_id)
+    await c.answer()
+@r.callback_query(F.data.startswith("tc:"))
+async def tc(c: CallbackQuery):
+    if not await need(c, "payments.confirm"): return
+    _, tid, uid = c.data.split(":")
+    async with Session() as s: e = await s.get(TEntry, (int(tid), int(uid)))
+    await c.message.answer(f"Did ₦{e.amount:,} actually arrive in your bank account?", reply_markup=kb([[("Yes, it arrived", f"tc2:{tid}:{uid}"), ("Cancel", "adm")]])); await c.answer()
+@r.callback_query(F.data.startswith("tc2:"))
+async def tc2(c: CallbackQuery):
+    if not await need(c, "payments.confirm"): return
+    _, tid, uid = c.data.split(":"); tid, uid = int(tid), int(uid)
+    async with Session() as s, s.begin():
+        x = await s.execute(update(TEntry).where(TEntry.tournament_id == tid, TEntry.user_id == uid, TEntry.status == "submitted").values(status="confirmed", reviewed_by=c.from_user.id))
+        if x.rowcount != 1: return await c.answer("Already handled", show_alert=True)
+        t = await s.get(Tournament, tid); await audit(s, c.from_user.id, "tournament.pay_confirm", tid, {"user": uid})
+    await safe_send(bot, uid, text=f"✅ Payment confirmed. You are registered for <b>{esc(t.name)}</b>. Room details will be sent here before the start.")
+    await c.message.answer("Confirmed. Player notified."); await c.answer()
+@r.callback_query(F.data.startswith("tx:"))
+async def tx(c: CallbackQuery):
+    if not await need(c, "payments.confirm"): return
+    _, tid, uid = c.data.split(":"); tid, uid = int(tid), int(uid)
+    async with Session() as s, s.begin():
+        x = await s.execute(delete(TEntry).where(TEntry.tournament_id == tid, TEntry.user_id == uid, TEntry.status == "submitted"))
+        if x.rowcount != 1: return await c.answer("Already handled", show_alert=True)
+        await audit(s, c.from_user.id, "tournament.pay_reject", tid, {"user": uid})
+    await safe_send(bot, uid, text="❌ We could not verify your tournament payment. Please contact support.")
+    await c.answer("Rejected")

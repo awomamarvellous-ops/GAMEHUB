@@ -1,12 +1,14 @@
 import asyncio, hmac, logging
 from datetime import timedelta
-from sqlalchemy import update
+from sqlalchemy import update, delete
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Header, HTTPException, Request
 from aiogram.types import Update
 from bot import bot, dp
+import arena
+dp.include_router(arena.ar)
 from config import settings, public_url
-from db import init_db, engine, Session, Order, now
+from db import init_db, engine, Session, Order, TEntry, now
 
 logging.basicConfig(level=logging.INFO)
 
@@ -16,6 +18,7 @@ async def expire_loop():
             async with Session() as s, s.begin():
                 await s.execute(update(Order).where(Order.status == "AWAITING_PAYMENT", Order.created_at < now() - timedelta(hours=24))
                                 .values(status="EXPIRED", updated_at=now()))
+                await s.execute(delete(TEntry).where(TEntry.status == "pending", TEntry.created_at < now() - timedelta(hours=3)))  # free held slots
         except Exception: logging.exception("expiry loop")
         await asyncio.sleep(600)
 
