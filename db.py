@@ -47,6 +47,8 @@ class Product(Base):
     name: Mapped[str] = mapped_column(String(120))
     tier: Mapped[str | None] = mapped_column(String(30))
     price: Mapped[int] = mapped_column(Integer)                  # NGN, or Stars when method = stars
+    cost: Mapped[int] = mapped_column(Integer, default=0)        # what it costs the owner (profit tracking)
+    stock: Mapped[int | None] = mapped_column(Integer)          # None = unlimited; 0 = sold out
     method: Mapped[str] = mapped_column(String(8))               # bank | stars
     description: Mapped[str | None] = mapped_column(Text)
     photo_id: Mapped[str | None] = mapped_column(String(300))    # Telegram file_id
@@ -71,6 +73,7 @@ class Order(Base):
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id"))
     product_name: Mapped[str] = mapped_column(String(120))      # snapshot
     amount: Mapped[int] = mapped_column(Integer)                 # locked at creation
+    cost: Mapped[int] = mapped_column(Integer, default=0)        # cost snapshot at purchase
     currency: Mapped[str] = mapped_column(String(4))             # NGN | XTR
     status: Mapped[str] = mapped_column(String(24), default="AWAITING_PAYMENT")
     pay_ref: Mapped[str | None] = mapped_column(String(80), unique=True)  # duplicate protection
@@ -88,7 +91,8 @@ class Tournament(Base):
     starts: Mapped[str | None] = mapped_column(String(80))
     slots: Mapped[int] = mapped_column(Integer, default=32)
     status: Mapped[str] = mapped_column(String(10), default="open")   # open | closed
-    fee: Mapped[int] = mapped_column(Integer, default=0)               # Telegram Stars, 0 = free
+    fee: Mapped[int] = mapped_column(Integer, default=0)               # entry fee in Naira, 0 = free
+    cost: Mapped[int] = mapped_column(Integer, default=0)              # event cost to the owner
     prize: Mapped[str | None] = mapped_column(Text)
     flyer_id: Mapped[str | None] = mapped_column(String(300))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
@@ -118,6 +122,8 @@ class Player(Base):
     __tablename__ = "players"
     tg_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     ff_uid: Mapped[str] = mapped_column(String(20))
+    adult_ok: Mapped[bool] = mapped_column(Boolean, default=False)
+    bank: Mapped[str | None] = mapped_column(Text)
 
 class Match(Base):
     __tablename__ = "matches"
@@ -128,13 +134,42 @@ class Match(Base):
     a_uid: Mapped[str | None] = mapped_column(String(20))
     b_uid: Mapped[str | None] = mapped_column(String(20))
     rules: Mapped[str] = mapped_column(String(300))
-    status: Mapped[str] = mapped_column(String(12), default="OPEN")
+    status: Mapped[str] = mapped_column(String(20), default="OPEN")
+    stake: Mapped[int] = mapped_column(Integer, default=0)
+    fee_pct: Mapped[int] = mapped_column(Integer, default=0)
+    fee: Mapped[int] = mapped_column(Integer, default=0)
+    payout: Mapped[int] = mapped_column(Integer, default=0)
+    payout_status: Mapped[str] = mapped_column(String(8), default="none")
+    payout_ref: Mapped[str | None] = mapped_column(String(80))
     a_ok: Mapped[bool] = mapped_column(Boolean, default=False)
     b_ok: Mapped[bool] = mapped_column(Boolean, default=False)
     a_claim: Mapped[str | None] = mapped_column(String(1))
     b_claim: Mapped[str | None] = mapped_column(String(1))
     winner_id: Mapped[int | None] = mapped_column(BigInteger)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class MPay(Base):
+    __tablename__ = "match_payments"
+    match_id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    status: Mapped[str] = mapped_column(String(12), default="pending")   # pending | submitted | confirmed | refund_due | refunded
+    ref: Mapped[str | None] = mapped_column(String(80), unique=True)
+    receipt_id: Mapped[str | None] = mapped_column(String(300))
+    reviewed_by: Mapped[int | None] = mapped_column(BigInteger)
+
+class Expense(Base):
+    __tablename__ = "expenses"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    label: Mapped[str] = mapped_column(String(120))
+    amount: Mapped[int] = mapped_column(Integer)
+    by: Mapped[int | None] = mapped_column(BigInteger)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class TResult(Base):
+    __tablename__ = "tournament_results"
+    tournament_id: Mapped[int] = mapped_column(primary_key=True)
+    place: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(BigInteger)
 
 class Evidence(Base):
     __tablename__ = "evidence"
@@ -176,7 +211,20 @@ async def init_db():
                   "ALTER TABLE tournament_entries ADD COLUMN IF NOT EXISTS receipt_id VARCHAR(300)",
                   "ALTER TABLE tournament_entries ADD COLUMN IF NOT EXISTS reviewed_by BIGINT",
                   "ALTER TABLE tournament_entries ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT now()",
-                  "CREATE UNIQUE INDEX IF NOT EXISTS ix_tentry_payref ON tournament_entries(pay_ref)"):
+                  "CREATE UNIQUE INDEX IF NOT EXISTS ix_tentry_payref ON tournament_entries(pay_ref)",
+                  "ALTER TABLE products ADD COLUMN IF NOT EXISTS cost INTEGER DEFAULT 0",
+                  "ALTER TABLE products ADD COLUMN IF NOT EXISTS stock INTEGER",
+                  "ALTER TABLE orders ADD COLUMN IF NOT EXISTS cost INTEGER DEFAULT 0",
+                  "ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS cost INTEGER DEFAULT 0",
+                  "ALTER TABLE players ADD COLUMN IF NOT EXISTS adult_ok BOOLEAN DEFAULT FALSE",
+                  "ALTER TABLE players ADD COLUMN IF NOT EXISTS bank TEXT",
+                  "ALTER TABLE matches ALTER COLUMN status TYPE VARCHAR(20)",
+                  "ALTER TABLE matches ADD COLUMN IF NOT EXISTS stake INTEGER DEFAULT 0",
+                  "ALTER TABLE matches ADD COLUMN IF NOT EXISTS fee_pct INTEGER DEFAULT 0",
+                  "ALTER TABLE matches ADD COLUMN IF NOT EXISTS fee INTEGER DEFAULT 0",
+                  "ALTER TABLE matches ADD COLUMN IF NOT EXISTS payout INTEGER DEFAULT 0",
+                  "ALTER TABLE matches ADD COLUMN IF NOT EXISTS payout_status VARCHAR(8) DEFAULT 'none'",
+                  "ALTER TABLE matches ADD COLUMN IF NOT EXISTS payout_ref VARCHAR(80)"):
             await c.execute(text(q))          # upgrades tables created by an earlier version
         # audit log is append-only at database level
         await c.execute(text("""CREATE OR REPLACE FUNCTION audit_block() RETURNS trigger AS $$

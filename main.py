@@ -1,36 +1,61 @@
-import asyncio, hmac, logging
-from datetime import timedelta
-from sqlalchemy import update, delete
+import asyncio, hmac, logging, time
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from fastapi import FastAPI, Header, HTTPException, Request
+from sqlalchemy import select, delete, func
 from aiogram.types import Update
-from bot import bot, dp
-import arena
-dp.include_router(arena.ar)
+from bot import bot, dp, restore_stock, kb
+import arena, extras
+dp.include_router(arena.ar); dp.include_router(extras.xr)
 from config import settings, public_url
-from db import init_db, engine, Session, Order, TEntry, now
+from db import init_db, engine, Session, Order, TEntry, MPay, Match, Setting, now
+from services import move, safe_send
 
 logging.basicConfig(level=logging.INFO)
+last_remind = 0.0
 
-async def expire_loop():
-    while True:                      # unpaid orders expire after 24 hours
+async def remind():
+    """Nudge the owner about manual work that is waiting (payments, verification, payouts)."""
+    global last_remind
+    old = now() - timedelta(minutes=30)
+    async with Session() as s:
+        pay = await s.scalar(select(func.count()).select_from(Order).where(Order.status.in_(["PAYMENT_SUBMITTED", "UNDER_REVIEW"]), Order.updated_at < old))
+        pay += await s.scalar(select(func.count()).select_from(TEntry).where(TEntry.status == "submitted"))
+        pay += await s.scalar(select(func.count()).select_from(MPay).where(MPay.status == "submitted"))
+        ver = await s.scalar(select(func.count()).select_from(Match).where(Match.status.in_(["VERIFYING", "DISPUTED"])))
+        due = await s.scalar(select(func.count()).select_from(Match).where(Match.payout_status == "due")) + await s.scalar(select(func.count()).select_from(MPay).where(MPay.status == "refund_due"))
+    if pay + ver + due and time.monotonic() - last_remind > 3600:
+        last_remind = time.monotonic()
+        await safe_send(bot, settings.owner_id, text=f"⏰ <b>Waiting on you</b>\n💳 Payments to check: {pay}\n🔎 Matches to verify/resolve: {ver}\n💸 Payouts/refunds due: {due}", reply_markup=kb([[("Open admin", "adm")]]))
+
+async def daily_backup():
+    async with Session() as s:
+        row = await s.get(Setting, "last_backup")
+        if row and now() - __import__("datetime").datetime.fromisoformat(row.value) < timedelta(hours=24): return
+    await extras.send_backup(settings.owner_id, "💾 Daily backup")
+    async with Session() as s, s.begin():
+        row = await s.get(Setting, "last_backup")
+        if row: row.value = now().isoformat()
+        else: s.add(Setting(key="last_backup", value=now().isoformat()))
+
+async def housekeeping():
+    while True:
         try:
             async with Session() as s, s.begin():
-                await s.execute(update(Order).where(Order.status == "AWAITING_PAYMENT", Order.created_at < now() - timedelta(hours=24))
-                                .values(status="EXPIRED", updated_at=now()))
-                await s.execute(delete(TEntry).where(TEntry.status == "pending", TEntry.created_at < now() - timedelta(hours=3)))  # free held slots
-        except Exception: logging.exception("expiry loop")
+                for o in (await s.scalars(select(Order).where(Order.status == "AWAITING_PAYMENT", Order.created_at < now() - timedelta(hours=24)))).all():
+                    if await move(s, o.id, "AWAITING_PAYMENT", "EXPIRED"): await restore_stock(s, o)
+                await s.execute(delete(TEntry).where(TEntry.status == "pending", TEntry.created_at < now() - timedelta(hours=3)))
+            await arena.sweep(); await remind(); await daily_backup()
+        except Exception: logging.exception("housekeeping")
         await asyncio.sleep(600)
 
 @asynccontextmanager
 async def lifespan(app):
     await init_db()
-    await bot.set_webhook(f"{public_url()}/webhook", secret_token=settings.webhook_secret,
-                          allowed_updates=dp.resolve_used_update_types())
-    task = asyncio.create_task(expire_loop())
+    await bot.set_webhook(f"{public_url()}/webhook", secret_token=settings.webhook_secret, allowed_updates=dp.resolve_used_update_types())
+    task = asyncio.create_task(housekeeping())
     yield
-    task.cancel()
-    await bot.session.close(); await engine.dispose()
+    task.cancel(); await bot.session.close(); await engine.dispose()
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 

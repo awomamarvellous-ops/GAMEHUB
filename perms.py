@@ -6,9 +6,9 @@ from db import UserPermission, User, Audit
 # The owner can grant these one by one.
 GRANTABLE = ["products.view","products.create","products.edit","products.publish","products.archive",
   "categories.manage","orders.view","orders.manage","payments.review","payments.confirm",
-  "tournaments.manage","arena.manage","pages.manage","customers.reply","support.reply","announcements.send","analytics.view","audit.view"]
+  "tournaments.manage","users.manage","arena.manage","pages.manage","customers.reply","support.reply","announcements.send","analytics.view","audit.view"]
 # Owner only. Never grantable, never stored.
-OWNER_ONLY = ["moderators.manage","permissions.manage","features.toggle","settings.edit","bank.edit"]
+OWNER_ONLY = ["backup.manage","stakes.settings","moderators.manage","permissions.manage","features.toggle","settings.edit","bank.edit"]
 
 def is_owner(uid: int) -> bool: return uid == settings.owner_id
 
