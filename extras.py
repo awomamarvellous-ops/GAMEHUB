@@ -1,15 +1,15 @@
 """Finance and safety tools: users (suspend/block), sales + profit reports, expenses, backup/restore,
 1v1 money settings, tournament results + leaderboard + registrations."""
-import asyncio, io, json, secrets
+import asyncio, io, json, random, secrets
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from aiogram import Router, F
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message, BufferedInputFile, InlineKeyboardButton as B, InlineKeyboardMarkup as M
-from sqlalchemy import select, func, text, update, DateTime
+from sqlalchemy import select, func, text, update, or_, and_, DateTime
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from bot import bot, kb, show, esc, safe_send, need, Throttle, acat, feature_on
+from bot import bot, kb, show, esc, safe_send, need, Throttle, acat, feature_on, cached
 from config import settings
 from db import *
 from perms import audit, can
@@ -439,11 +439,11 @@ async def blast(ids, by, label, send):
         await asyncio.sleep(0.05)
     await safe_send(bot, by, text=f"📣 {label}: delivered to {ok} of {len(ids)} people.")
 async def audience():
-    async with Session() as s: return list(await s.scalars(select(User.tg_id).where(User.status == "active")))
+    async with Session() as s: return list(await s.scalars(select(User.tg_id).where(User.status == "active", User.alerts_ok.is_not(False))))   # people who turned alerts off are respected
 @xr.callback_query(F.data == "abc")
 async def abc_menu(c: CallbackQuery):
     if not await need(c, "announcements.send"): return
-    await show(c, "📣 <b>Broadcast</b>\nSend to every active user.", kb([[("✏️ Message", "abcm")], [("💬 WhatsApp group", "abw")], [("🏆 Tournament", "abt")], [("⬅️ Back", "ag:people")]]))
+    await show(c, "📣 <b>Broadcast</b>\nSend to every active user who has alerts on.", kb([[("✏️ Message only", "abcm"), ("🔗 Feature or page", "abf")], [("🛍 Product", "abp"), ("🏆 Tournament", "abt")], [("💬 WhatsApp group", "abw")], [("⬅️ Back", "ag:people")]]))
 class WA(StatesGroup): link = State()
 @xr.callback_query(F.data == "abw")
 async def abw(c: CallbackQuery):
@@ -690,3 +690,205 @@ async def affiliate_job():
         if nxt and nxt - n <= 10 and a.nudged < nxt:
             async with Session() as s, s.begin(): await s.execute(update(Affiliate).where(Affiliate.tg_id == a.tg_id).values(nudged=nxt))
             await safe_send(bot, a.tg_id, text=f"🔥 You are just {nxt - n} qualified referrals away from your next reward!")
+
+# ================= selling: video submission -> owner review -> one-to-one chat =================
+SELL_RULES = ("💼 <b>Sell a product</b>\nYou can sell gaming gear, accessories and services.\n\n🚫 <b>Not allowed:</b> game accounts, login details or passwords. Garena bans account trading, so we cannot list it.\n\n"
+              "You send a <b>full video</b> of the product. Our team reviews it and, if approved, talks with you here.")
+BANNED = ("account", "login", "password", "passcode")
+banned = lambda t: any(w in t.lower() for w in BANNED)
+class SL(StatesGroup): title = State(); price = State(); desc = State(); video = State()
+class SR(StatesGroup): why = State()
+async def staff_ids(s, perm): return {settings.owner_id} | set(await s.scalars(select(UserPermission.tg_id).where(UserPermission.perm == perm)))
+@xr.callback_query(F.data == "sell")
+async def sell(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    async with Session() as s:
+        if not await feature_on(s, "sell"): return await c.answer("Selling is not open yet.", show_alert=True)
+    await show(c, SELL_RULES, kb([[("✅ I understand, continue", "sellgo")], [("📋 My submissions", "sellmy")], [("⬅️ Back", "more")]]))
+@xr.callback_query(F.data == "sellgo")
+async def sellgo(c: CallbackQuery, state: FSMContext):
+    async with Session() as s: n = await s.scalar(select(func.count()).select_from(Submission).where(Submission.user_id == c.from_user.id, Submission.status == "pending"))
+    if n >= 3: return await c.answer("You already have 3 submissions waiting for review.", show_alert=True)
+    await state.set_state(SL.title); await c.message.answer("What is the product? Send its name."); await c.answer()
+@xr.message(SL.title, F.text)
+async def sl1(m: Message, state: FSMContext):
+    if banned(m.text): await state.clear(); return await m.answer("Game accounts and login details cannot be sold here.\n\n" + SELL_RULES, reply_markup=kb([[("⬅️ Back", "more")]]))
+    await state.update_data(title=m.text[:120]); await state.set_state(SL.price); await m.answer("Your asking price in ₦ (or type negotiable).")
+@xr.message(SL.price, F.text)
+async def sl2(m: Message, state: FSMContext): await state.update_data(price=m.text[:40]); await state.set_state(SL.desc); await m.answer("Describe it briefly: condition and what is included.")
+@xr.message(SL.desc, F.text)
+async def sl3(m: Message, state: FSMContext):
+    if banned(m.text): await state.clear(); return await m.answer("Game accounts and login details cannot be sold here.", reply_markup=kb([[("⬅️ Back", "more")]]))
+    await state.update_data(desc=m.text[:800]); await state.set_state(SL.video)
+    await m.answer("Now send a <b>full video</b> of the product, showing it clearly from every side. If it is large, send it as a file.")
+@xr.message(SL.video, F.video | F.document)
+async def sl4(m: Message, state: FSMContext):
+    if m.document and not (m.document.mime_type or "").startswith("video/"): return await m.answer("Please send a video of the product.")
+    d = await state.get_data(); vid, kind = (m.video.file_id, "video") if m.video else (m.document.file_id, "document")
+    async with Session() as s, s.begin():
+        x = Submission(user_id=m.from_user.id, title=d["title"], price=d["price"], description=d["desc"], video_id=vid, vkind=kind); s.add(x); await s.flush()
+        await audit(s, m.from_user.id, "seller.submit", x.id); ids = await staff_ids(s, "sellers.review")
+    await state.clear(); await m.answer(f"✅ Submitted (#{x.id}). We will review it and message you here.", reply_markup=kb([[("📋 My submissions", "sellmy"), ("⬅️ Back", "more")]]))
+    cap = f"💼 <b>Seller submission #{x.id}</b>\n{esc(x.title)} · {esc(x.price)}\nFrom {esc(m.from_user.full_name)} (<code>{m.from_user.id}</code>)"
+    for i in ids: await safe_send(bot, i, "send_video" if kind == "video" else "send_document", **{kind: vid}, caption=cap, reply_markup=kb([[("Review", f"slv:{x.id}")]]))
+@xr.callback_query(F.data == "sellmy")
+async def sellmy(c: CallbackQuery):
+    async with Session() as s: xs = (await s.scalars(select(Submission).where(Submission.user_id == c.from_user.id).order_by(Submission.id.desc()).limit(10))).all()
+    ic = {"pending": "⏳ in review", "approved": "✅ approved", "rejected": "❌ not approved"}
+    await show(c, "📋 <b>My submissions</b>\n" + ("\n".join(f"#{x.id} · {esc(x.title)} · {ic.get(x.status, x.status)}" for x in xs) or "None yet."), kb([[("⬅️ Back", "sell")]]))
+@xr.callback_query(F.data == "sl")
+async def sl(c: CallbackQuery):
+    if not await need(c, "sellers.review"): return
+    async with Session() as s: xs = (await s.scalars(select(Submission).where(Submission.status == "pending").order_by(Submission.id))).all()
+    await show(c, "💼 <b>Seller submissions</b>" if xs else "No submissions waiting.", kb([[(f"#{x.id} · {x.title} · {x.price}", f"slv:{x.id}")] for x in xs] + [[("⬅️ Back", "ag:store")]]))
+@xr.callback_query(F.data.startswith("slv:"))
+async def slv(c: CallbackQuery):
+    if not await need(c, "sellers.review"): return
+    async with Session() as s: x = await s.get(Submission, int(c.data[4:])); u = await s.get(User, x.user_id)
+    rows = [[("✅ Approve", f"sla:{x.id}"), ("❌ Reject", f"slr:{x.id}")]] if x.status == "pending" else []
+    rows.append([("💬 Talk to seller", f"rp:{x.user_id}")])
+    await c.message.answer(f"💼 <b>#{x.id}</b> · {x.status}\n{esc(x.title)} · {esc(x.price)}\nSeller: {esc(u.name or '')} (<code>{x.user_id}</code>)\n\n{esc(x.description)}", reply_markup=kb(rows))
+    await safe_send(bot, c.from_user.id, "send_video" if x.vkind == "video" else "send_document", **{x.vkind: x.video_id}); await c.answer()
+@xr.callback_query(F.data.startswith("sla:"))
+async def sla(c: CallbackQuery):
+    if not await need(c, "sellers.review"): return
+    async with Session() as s, s.begin():
+        r = await s.execute(update(Submission).where(Submission.id == int(c.data[4:]), Submission.status == "pending").values(status="approved", reviewed_by=c.from_user.id))
+        if r.rowcount != 1: return await c.answer("Already handled.", show_alert=True)
+        x = await s.get(Submission, int(c.data[4:])); await audit(s, c.from_user.id, "seller.approve", x.id)
+    await safe_send(bot, x.user_id, text=f"✅ Your product “{esc(x.title)}” was approved. We will message you here shortly. You can also message us any time.", reply_markup=kb([[("💬 Message us", "sup")]]))
+    await c.message.answer("Approved. The seller was told. Tap Talk to seller to start the chat.", reply_markup=kb([[("💬 Talk to seller", f"rp:{x.user_id}")]])); await c.answer()
+@xr.callback_query(F.data.startswith("slr:"))
+async def slr(c: CallbackQuery, state: FSMContext):
+    if not await need(c, "sellers.review"): return
+    await state.update_data(sid=int(c.data[4:])); await state.set_state(SR.why); await c.message.answer("Reason for rejecting? Send - for none."); await c.answer()
+@xr.message(SR.why, F.text)
+async def sr_why(m: Message, state: FSMContext):
+    d = await state.get_data()
+    async with Session() as s, s.begin():
+        if not await can(s, m.from_user.id, "sellers.review"): return await m.answer("Access denied")
+        r = await s.execute(update(Submission).where(Submission.id == d["sid"], Submission.status == "pending").values(status="rejected", note=None if m.text == "-" else m.text[:300], reviewed_by=m.from_user.id))
+        if r.rowcount != 1: await state.clear(); return await m.answer("Already handled.")
+        x = await s.get(Submission, d["sid"]); await audit(s, m.from_user.id, "seller.reject", x.id)
+    await state.clear(); await safe_send(bot, x.user_id, text=f"❌ Your product “{esc(x.title)}” was not approved." + (f"\nReason: {esc(m.text[:300])}" if m.text != "-" else ""))
+    await m.answer("Rejected. The seller was told.")
+
+# ================= retention: reminders, win-back, alerts on/off =================
+NUDGES = ["👋 We saved you a spot! New tournaments and gear are waiting on GAMEHUB.", "🎮 Ready for your next match? Tournaments and the 1v1 Arena are open.", "🔥 Plenty is happening on GAMEHUB. Come and see what is new."]
+@xr.callback_query(F.data == "alerts")
+async def alerts(c: CallbackQuery):
+    async with Session() as s: u = await s.get(User, c.from_user.id)
+    on = u.alerts_ok is not False
+    await show(c, f"🔔 <b>Alerts</b>\nStatus: <b>{'ON' if on else 'OFF'}</b>\nWe send occasional news about tournaments and new items, and reminders about unfinished payments. Turn it off any time.", kb([[("🔕 Turn off" if on else "🔔 Turn on", "altg")], [("⬅️ Back", "more")]]))
+@xr.callback_query(F.data == "altg")
+async def altg(c: CallbackQuery):
+    async with Session() as s, s.begin(): u = await s.get(User, c.from_user.id); u.alerts_ok = not (u.alerts_ok is not False)
+    await alerts(c)
+@xr.callback_query(F.data == "alerts0")
+async def alerts0(c: CallbackQuery):
+    async with Session() as s, s.begin(): u = await s.get(User, c.from_user.id); u.alerts_ok = False
+    await c.answer("Reminders are off. You can turn them back on in More, then Alerts.", show_alert=True)
+async def retention_job():
+    t = now(); hr = datetime.now(LAGOS).hour
+    async with Session() as s, s.begin():       # unfinished payments: one gentle reminder each
+        orders = (await s.scalars(select(Order).where(Order.status == "AWAITING_PAYMENT", Order.reminded.is_not(True), Order.created_at < t - timedelta(hours=1), Order.created_at > t - timedelta(hours=23)).limit(200))).all()
+        for o in orders: o.reminded = True
+        ents = (await s.execute(select(TEntry, Tournament.name).join(Tournament, Tournament.id == TEntry.tournament_id).where(TEntry.status == "pending", TEntry.reminded.is_not(True), TEntry.created_at < t - timedelta(minutes=90), TEntry.created_at > t - timedelta(hours=3)).limit(200))).all()
+        for e, _ in ents: e.reminded = True
+    for o in orders: await safe_send(bot, o.user_id, text=f"🛒 Your order for <b>{esc(o.product_name)}</b> is still waiting. Tap to finish it.", reply_markup=kb([[("Continue", f"buy:{o.product_id}")]]))
+    for e, nm in ents: await safe_send(bot, e.user_id, text=f"🏆 Your slot in <b>{esc(nm)}</b> is held for about another hour. Tap to complete your registration.", reply_markup=kb([[("Continue", f"tv:{e.tournament_id}")]]))
+    if not 9 <= hr < 20: return                  # win-back messages only in the daytime
+    async with Session() as s:
+        us_ = (await s.scalars(select(User).where(User.status == "active", User.alerts_ok.is_not(False), User.last_seen.is_not(None), User.last_seen > t - timedelta(days=30),
+              or_(and_(User.last_nudge.is_(None), User.last_seen < t - timedelta(days=1)), and_(User.last_nudge < t - timedelta(days=7), User.last_seen < t - timedelta(days=3)))).limit(100))).all()
+        if not us_: return
+        cnt = dict((await s.execute(select(TEntry.tournament_id, func.count()).group_by(TEntry.tournament_id))).all())
+        ts = [x for x in (await s.scalars(select(Tournament).where(Tournament.status == "open").order_by(Tournament.id.desc()))).all() if cnt.get(x.id, 0) < x.slots]
+    msg = (f"🏆 <b>{esc(ts[0].name)}</b> has {ts[0].slots - cnt.get(ts[0].id, 0)} slots left. Come and join!" if ts else None)
+    mk = kb([[("🛍 Shop", "mk"), ("🏆 Tournaments", "tour")], [("🔕 Stop reminders", "alerts0")]]); sent, gone = [], []
+    for u in us_:
+        r = await safe_send(bot, u.tg_id, text=msg or random.choice(NUDGES), reply_markup=mk); (sent if r else gone).append(u.tg_id); await asyncio.sleep(0.05)
+    async with Session() as s, s.begin():
+        if sent: await s.execute(update(User).where(User.tg_id.in_(sent)).values(last_nudge=t))
+        if gone: await s.execute(update(User).where(User.tg_id.in_(gone)).values(alerts_ok=False, last_nudge=t))      # they blocked the bot
+
+# ================= broadcast ANY feature, category, product or page =================
+class BF(StatesGroup): text = State(); photo = State()
+TARGETS = {"shop": ("🛍 Shop", "mk", "🛍 The GAMEHUB shop is open. Take a look!"), "tour": ("🏆 Tournaments", "tour", "🏆 Tournaments are open. Join and play!"),
+           "arena": ("⚔️ 1v1 Arena", "v1", "⚔️ Challenge a friend in the 1v1 Arena."), "aff": ("🤝 Affiliate", "aff", "🤝 Earn rewards with the GAMEHUB affiliate program."),
+           "sell": ("💼 Sell", "sell", "💼 Got a product to sell? Send us a video."), "sup": ("💬 Support", "sup", "💬 Need help? Our team is here.")}
+@xr.callback_query(F.data == "abf")
+async def abf(c: CallbackQuery):
+    if not await need(c, "announcements.send"): return
+    items = [(v[0], f"abf1:{k}") for k, v in TARGETS.items()] + [("🗂 A category", "abfc"), ("📄 A page", "abfp")]
+    await show(c, "🔗 <b>Broadcast a feature</b>\nWhat should people open?", kb([items[i:i + 2] for i in range(0, len(items), 2)] + [[("⬅️ Back", "abc")]]))
+async def bf_start(c, state, target, label, default, photo=None):
+    await state.update_data(target=target, label=label, default=default, photo=photo); await state.set_state(BF.text)
+    await c.message.answer(f"Type the message people will see.\nSend - to use: <i>{esc(default)}</i>"); await c.answer()
+@xr.callback_query(F.data.startswith("abf1:"))
+async def abf1(c: CallbackQuery, state: FSMContext):
+    if not await need(c, "announcements.send"): return
+    l, cb, dflt = TARGETS[c.data[5:]]; await bf_start(c, state, cb, l, dflt)
+@xr.callback_query(F.data == "abfc")
+async def abfc(c: CallbackQuery):
+    if not await need(c, "announcements.send"): return
+    cats = await cached("cats", 10, _cats_x)
+    await show(c, "🗂 Pick a category to promote.", kb([[(x.name, f"abf2:{x.id}")] for x in cats] + [[("⬅️ Back", "abf")]]))
+async def _cats_x():
+    async with Session() as s: return (await s.scalars(select(Category).where(Category.active).order_by(Category.id))).all()
+@xr.callback_query(F.data.startswith("abf2:"))
+async def abf2(c: CallbackQuery, state: FSMContext):
+    if not await need(c, "announcements.send"): return
+    async with Session() as s: x = await s.get(Category, int(c.data[5:]))
+    await bf_start(c, state, f"c:{x.id}", f"🛍 View {x.name}", f"🛍 New in {x.name}. Take a look!")
+@xr.callback_query(F.data == "abfp")
+async def abfp(c: CallbackQuery):
+    if not await need(c, "announcements.send"): return
+    async with Session() as s: ps = (await s.scalars(select(Page).where(Page.active))).all()
+    await show(c, "📄 Pick a page to promote." if ps else "You have no custom pages yet.", kb([[(x.title, f"abf3:{x.id}")] for x in ps] + [[("⬅️ Back", "abf")]]))
+@xr.callback_query(F.data.startswith("abf3:"))
+async def abf3(c: CallbackQuery, state: FSMContext):
+    if not await need(c, "announcements.send"): return
+    async with Session() as s: x = await s.get(Page, int(c.data[5:]))
+    await bf_start(c, state, f"pg:{x.id}", f"📄 {x.title}"[:40], f"📄 {x.title}")
+@xr.callback_query(F.data == "abp")
+async def abp(c: CallbackQuery):
+    if not await need(c, "announcements.send"): return
+    cats = await cached("cats", 10, _cats_x)
+    await show(c, "🛍 <b>Broadcast a product</b>\nPick its category.", kb([[(x.name, f"abpc:{x.id}")] for x in cats] + [[("⬅️ Back", "abc")]]))
+@xr.callback_query(F.data.startswith("abpc:"))
+async def abpc(c: CallbackQuery):
+    if not await need(c, "announcements.send"): return
+    async with Session() as s: ps = (await s.scalars(select(Product).where(Product.category_id == int(c.data[5:]), Product.status == "published", Product.stock.is_(None) | (Product.stock > 0)).order_by(Product.id.desc()).limit(20))).all()
+    await show(c, "Pick the product." if ps else "No available products in that category.", kb([[(f"{p.name} · {p.price:,}", f"abpp:{p.id}")] for p in ps] + [[("⬅️ Back", "abp")]]))
+@xr.callback_query(F.data.startswith("abpp:"))
+async def abpp(c: CallbackQuery, state: FSMContext):
+    if not await need(c, "announcements.send"): return
+    async with Session() as s: p = await s.get(Product, int(c.data[5:]))
+    await bf_start(c, state, f"p:{p.id}", "🛍 View product", f"✨ {p.name} · {'₦' + format(p.price, ',') if p.method == 'bank' else str(p.price) + ' ★'}", p.photo_id)
+def bf_sender(d):
+    mk = M(inline_keyboard=[[B(text=d["label"][:40], callback_data=d["target"])]]); txt = d["text"]
+    if d.get("photo"): return (lambda u: safe_send(bot, u, "send_photo", photo=d["photo"], caption=txt[:1024], reply_markup=mk)), mk
+    return (lambda u: safe_send(bot, u, text=txt[:4000], reply_markup=mk)), mk
+async def bf_preview(m, state):
+    d = await state.get_data(); send, mk = bf_sender(d); await send(m.from_user.id); n = len(await audience()); await state.set_state(None)
+    await m.answer(f"That is how it looks. Send it to {n} people?", reply_markup=kb([[("Yes, send to everyone", "bfgo"), ("Cancel", "abc")]]))
+@xr.message(BF.text, F.text)
+async def bf_text(m: Message, state: FSMContext):
+    d = await state.get_data(); await state.update_data(text=d["default"] if m.text.strip() == "-" else m.text[:900])
+    if d.get("photo") or d["target"].startswith("p:"): return await bf_preview(m, state)
+    await state.set_state(BF.photo); await m.answer("Send an image to go with it, or - to skip.")
+@xr.message(BF.photo, F.photo | F.text)
+async def bf_photo(m: Message, state: FSMContext):
+    if m.photo: await state.update_data(photo=m.photo[-1].file_id)
+    elif m.text.strip() != "-": return await m.answer("Send a photo, or -")
+    await bf_preview(m, state)
+@xr.callback_query(F.data == "bfgo")
+async def bfgo(c: CallbackQuery, state: FSMContext):
+    if not await need(c, "announcements.send"): return
+    d = await state.get_data()
+    if not d.get("text"): return await c.answer("That broadcast expired. Start again.", show_alert=True)
+    send, _ = bf_sender(d); ids = await audience()
+    async with Session() as s, s.begin(): await audit(s, c.from_user.id, "broadcast.feature", d["target"])
+    await state.clear(); asyncio.create_task(blast(ids, c.from_user.id, "Broadcast", send))
+    await c.message.answer(f"Sending to {len(ids)} people. I will tell you when it finishes."); await c.answer()

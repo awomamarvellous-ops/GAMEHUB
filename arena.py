@@ -91,13 +91,10 @@ async def v1ok(c: CallbackQuery):
         p.adult_ok = True; await audit(s, c.from_user.id, "arena.adult_ok", c.from_user.id)
     await c.message.answer("✅ Noted. Now send the amount (or the match code) again."); await c.answer()
 ADULT = "Stake matches are for players aged 18 or older who may legally take part where they live. Tap below to confirm."
-MIN_AGE_H = 24
 async def stake_block(uid):
-    """Rules every stake player must meet: account age, saved payout account. Returns (text, markup) or None."""
+    """The only extra rule for stake matches: a saved payout account, so the winner can be credited. Returns (text, markup) or None."""
     async with Session() as s:
         u = await s.get(User, uid); p = await s.get(Player, uid)
-    if not u or now() - u.created_at < timedelta(hours=MIN_AGE_H):
-        return f"For safety, stake matches open {MIN_AGE_H} hours after you first use GAMEHUB. Friendly matches are available now.", kb([[("⬅️ Arena", "v1")]])
     if not p or not p.bank:
         return "Save your payout account first, so the winner can be credited. Tap below.", kb([[("🏦 Payout account", "pb")]])
     return None

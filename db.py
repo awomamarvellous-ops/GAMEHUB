@@ -18,6 +18,8 @@ class User(Base):
     status: Mapped[str] = mapped_column(String(12), default="active")   # active | suspended | blocked
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     last_seen: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    alerts_ok: Mapped[bool] = mapped_column(Boolean, default=True)      # false = no reminders or promos
+    last_nudge: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 class UserPermission(Base):
     __tablename__ = "user_permissions"
@@ -76,6 +78,7 @@ class Order(Base):
     product_name: Mapped[str] = mapped_column(String(120))      # snapshot
     amount: Mapped[int] = mapped_column(Integer)                 # locked at creation
     cost: Mapped[int] = mapped_column(Integer, default=0)        # cost snapshot at purchase
+    reminded: Mapped[bool] = mapped_column(Boolean, default=False)
     currency: Mapped[str] = mapped_column(String(4))             # NGN | XTR
     status: Mapped[str] = mapped_column(String(24), default="AWAITING_PAYMENT")
     pay_ref: Mapped[str | None] = mapped_column(String(80), unique=True)  # duplicate protection
@@ -113,6 +116,7 @@ class TEntry(Base):
     receipt_id: Mapped[str | None] = mapped_column(String(300))
     reviewed_by: Mapped[int | None] = mapped_column(BigInteger)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    reminded: Mapped[bool] = mapped_column(Boolean, default=False)
 
 class Page(Base):
     __tablename__ = "pages"
@@ -219,6 +223,20 @@ class Referral(Base):
     valid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))   # first CONFIRMED payment
     valid_via: Mapped[str | None] = mapped_column(String(12))
 
+class Submission(Base):
+    __tablename__ = "submissions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(BigInteger)
+    title: Mapped[str] = mapped_column(String(120))
+    price: Mapped[str] = mapped_column(String(40))
+    description: Mapped[str] = mapped_column(Text)
+    video_id: Mapped[str] = mapped_column(String(300))
+    vkind: Mapped[str] = mapped_column(String(8), default="video")
+    status: Mapped[str] = mapped_column(String(12), default="pending")   # pending | approved | rejected
+    note: Mapped[str | None] = mapped_column(Text)
+    reviewed_by: Mapped[int | None] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
 class Audit(Base):
     __tablename__ = "audit_logs"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -235,7 +253,7 @@ engine = create_async_engine(urlunsplit(_u._replace(query="")), pool_pre_ping=Tr
 Session = async_sessionmaker(engine, expire_on_commit=False)
 
 FEATURES = [("favourites","Favourites"),("featured","Featured products"),("new_arrivals","New arrivals"),
-            ("support","Customer support"),("tournaments","Tournaments"),("arena_1v1","1v1 challenges"),("creator_promo","Creator promotions (coming soon)"),("affiliate","Affiliate program")]
+            ("support","Customer support"),("tournaments","Tournaments"),("arena_1v1","1v1 challenges"),("creator_promo","Creator promotions (coming soon)"),("affiliate","Affiliate program"),("sell","Sell products")]
 
 async def init_db():
     async with engine.begin() as c:
@@ -253,6 +271,11 @@ async def init_db():
                   "CREATE UNIQUE INDEX IF NOT EXISTS ix_tentry_payref ON tournament_entries(pay_ref)",
                   "ALTER TABLE categories ADD COLUMN IF NOT EXISTS ranges VARCHAR(80)",
                   "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ",
+                  "ALTER TABLE users ADD COLUMN IF NOT EXISTS alerts_ok BOOLEAN DEFAULT TRUE",
+                  "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_nudge TIMESTAMPTZ",
+                  "ALTER TABLE orders ADD COLUMN IF NOT EXISTS reminded BOOLEAN DEFAULT FALSE",
+                  "ALTER TABLE tournament_entries ADD COLUMN IF NOT EXISTS reminded BOOLEAN DEFAULT FALSE",
+                  "CREATE INDEX IF NOT EXISTS ix_submissions_status ON submissions(status)",
                   "ALTER TABLE affiliates ADD COLUMN IF NOT EXISTS last_milestone INTEGER DEFAULT 0",
                   "ALTER TABLE affiliates ADD COLUMN IF NOT EXISTS nudged INTEGER DEFAULT 0",
                   "ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS prize_paid INTEGER DEFAULT 0",

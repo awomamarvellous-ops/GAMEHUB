@@ -1,6 +1,8 @@
-import asyncio, html, time
+import asyncio, contextvars, html, time
 from datetime import timedelta
 from aiogram import Bot, Dispatcher, Router, F, BaseMiddleware
+from aiogram.client.session.middlewares.base import BaseRequestMiddleware
+from aiogram.methods import SendMessage, SendPhoto, SendVideo, SendDocument, EditMessageText, EditMessageCaption
 from aiogram.client.default import DefaultBotProperties
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandStart, Command, CommandObject
@@ -21,6 +23,29 @@ from services import move, deliver, safe_send
 bot = Bot(settings.bot_token, default=DefaultBotProperties(parse_mode="HTML"))
 dp = Dispatcher(storage=RedisStorage.from_url(settings.redis_url) if settings.redis_url else MemoryStorage())
 r = Router(); dp.include_router(r)
+# ---- one live menu per chat: when a new menu appears, the old buttons are removed (no scattered buttons) ----
+CUR = contextvars.ContextVar("cur", default=0)         # the user whose update is being handled right now
+LASTMENU = {}
+KEEP = ("paid:", "tp:", "sp:")                          # payment prompts stay tappable until used
+def _keeps(mk): return any((b.callback_data or "").startswith(KEEP) for row in mk.inline_keyboard for b in row)
+async def _wipe(chat, mid):
+    try: await bot.edit_message_reply_markup(chat_id=chat, message_id=mid)
+    except Exception: pass
+class MenuWipe(BaseRequestMiddleware):
+    async def __call__(self, make_request, bot_, method):
+        mk = getattr(method, "reply_markup", None); chat = getattr(method, "chat_id", None)
+        live = isinstance(mk, M) and isinstance(chat, int) and chat == CUR.get() and not _keeps(mk)
+        sending = isinstance(method, (SendMessage, SendPhoto, SendVideo, SendDocument)); editing = isinstance(method, (EditMessageText, EditMessageCaption))
+        prev = LASTMENU.get(chat) if live else None
+        resp = await make_request(bot_, method)
+        if live and (sending or editing):
+            mid = resp.result.message_id if sending else method.message_id
+            if prev and prev != mid: asyncio.create_task(_wipe(chat, prev))
+            LASTMENU[chat] = mid
+            if len(LASTMENU) > 20000: LASTMENU.clear()
+        return resp
+bot.session.middleware(MenuWipe())
+
 esc = html.escape
 def kb(rows):
     rows = [row for row in rows if row]
@@ -48,6 +73,7 @@ class Throttle(BaseMiddleware):          # rate limit, repeated-tap guard, block
     async def __call__(self, h, ev, data):
         u = data.get("event_from_user")
         if not u: return await h(ev, data)
+        CUR.set(u.id)
         t = time.monotonic()
         if t - self.last.get(u.id, 0) < 0.4: return
         self.last[u.id] = t
@@ -642,11 +668,11 @@ async def pe_val(m: Message, state: FSMContext):
     await state.clear(); await m.answer("Updated. Existing orders keep their original price.")
 
 # ================= v2: admin panel, tournaments, category/product delete, overview, broadcast =================
-GROUPS = [("📦 Store", "ag:store", {"products.view", "products.create", "categories.manage"}), ("🏆 Events", "ag:events", {"tournaments.manage"}),
+GROUPS = [("📦 Store", "ag:store", {"products.view", "products.create", "categories.manage", "sellers.review"}), ("🏆 Events", "ag:events", {"tournaments.manage"}),
           ("⚔️ 1v1", "ag:arena", {"arena.manage"}), ("👥 People", "ag:people", {"moderators.manage", "announcements.send", "users.manage"}),
           ("📊 Reports", "ag:reports", {"analytics.view", "audit.view"}), ("🤝 Affiliates", "aaf", {"affiliate.manage"}),
           ("⚙️ Settings", "ag:settings", {"settings.edit", "bank.edit", "pages.manage", "features.toggle", "backup.manage", "stakes.settings", "partner.manage"})]
-SUB = {"store": ("📦 Store", [("📦 Products", "aprod", "products.view"), ("➕ New product", "anew", "products.create"), ("🗂 Categories", "acat", "categories.manage")]),
+SUB = {"store": ("📦 Store", [("📦 Products", "aprod", "products.view"), ("➕ New product", "anew", "products.create"), ("🗂 Categories", "acat", "categories.manage"), ("💼 Seller submissions", "sl", "sellers.review")]),
        "events": ("🏆 Events", [("🏆 Tournaments", "atour", "tournaments.manage")]),
        "arena": ("⚔️ 1v1", [("🔎 Verification", "vvl", "arena.manage"), ("📎 Evidence", "veq", "arena.manage"), ("⚖️ Disputes", "vq", "arena.manage"),
                             ("📜 Match history", "vhl", "arena.manage"), ("💸 Payouts & refunds", "pol", "arena.manage")]),
@@ -767,7 +793,7 @@ async def abc(c: CallbackQuery, state: FSMContext):
 async def bc_send(m: Message, state: FSMContext):
     async with Session() as s, s.begin():
         if not await can(s, m.from_user.id, "announcements.send"): return await m.answer("Access denied")
-        ids = list(await s.scalars(select(User.tg_id).where(User.status == "active")))
+        ids = list(await s.scalars(select(User.tg_id).where(User.status == "active", User.alerts_ok.is_not(False))))
         await audit(s, m.from_user.id, "broadcast", detail={"n": len(ids)})
     await state.clear(); await m.answer(f"Sending to {len(ids)} people...")
     asyncio.create_task(_bc(ids, m.text, m.from_user.id))
@@ -1050,7 +1076,7 @@ async def apd(c: CallbackQuery):
 async def more(c: CallbackQuery):
     on = await cached("features", 10, _features); pages = await cached("pages", 10, _pages)
     items = ([("❤️ Favourites", "favs")] if on.get("favourites") else []) + ([("🤝 Affiliate", "aff")] if on.get("affiliate") else []) \
-            + [(pg.title, f"pg:{pg.id}") for pg in pages] + [("📜 Terms", "terms")]
+            + ([("💼 Sell", "sell")] if on.get("sell") else []) + [(pg.title, f"pg:{pg.id}") for pg in pages] + [("🔔 Alerts", "alerts"), ("📜 Terms", "terms")]
     await show(c, "➕ <b>More</b>", kb([items[i:i + 2] for i in range(0, len(items), 2)] + [[("⬅️ Back", "home")]]))
 
 class TP(StatesGroup): ref = State(); receipt = State()

@@ -49,7 +49,7 @@ async def housekeeping():
                 for o in (await s.scalars(select(Order).where(Order.status == "AWAITING_PAYMENT", Order.created_at < now() - timedelta(hours=24)))).all():
                     if await move(s, o.id, "AWAITING_PAYMENT", "EXPIRED"): await restore_stock(s, o)
                 await s.execute(delete(TEntry).where(TEntry.status == "pending", TEntry.created_at < now() - timedelta(hours=3)))
-            await arena.sweep(); await remind(); await daily_backup(); await extras.affiliate_job()
+            await arena.sweep(); await remind(); await daily_backup(); await extras.affiliate_job(); await extras.retention_job()
         except Exception: logging.exception("housekeeping")
         await asyncio.sleep(600)
 
