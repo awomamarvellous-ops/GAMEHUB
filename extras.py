@@ -7,7 +7,7 @@ from aiogram import Router, F
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message, BufferedInputFile, InlineKeyboardButton as B, InlineKeyboardMarkup as M
-from sqlalchemy import select, func, text, update, or_, and_, DateTime
+from sqlalchemy import select, func, text, update, delete, or_, and_, DateTime
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from bot import bot, kb, show, esc, safe_send, need, Throttle, acat, feature_on, cached
 from config import settings
@@ -692,8 +692,12 @@ async def affiliate_job():
             await safe_send(bot, a.tg_id, text=f"🔥 You are just {nxt - n} qualified referrals away from your next reward!")
 
 # ================= selling: video submission -> owner review -> one-to-one chat =================
-SELL_RULES = ("💼 <b>Sell a product</b>\nYou can sell gaming gear, accessories and services.\n\n🚫 <b>Not allowed:</b> game accounts, login details or passwords. Garena bans account trading, so we cannot list it.\n\n"
-              "You send a <b>full video</b> of the product. Our team reviews it and, if approved, talks with you here.")
+SELL_DEFAULT = ("💼 <b>Sell a product</b>\nYou can sell gaming gear, accessories and services.\n\n"
+                "You send a <b>full video</b> of the product. Our team reviews it and, if approved, talks with you here.")
+SELL_FIXED = "✅ We list gaming gear, accessories and services. Anything game publishers or our terms do not allow will be declined."
+async def sell_text():
+    async with Session() as s: r = await s.get(Setting, "sell_text"); u = await s.get(Setting, "sell_rules")
+    return (esc(r.value) if r else SELL_DEFAULT) + "\n\n" + (esc(u.value) if u else SELL_FIXED)
 BANNED = ("account", "login", "password", "passcode")
 banned = lambda t: any(w in t.lower() for w in BANNED)
 class SL(StatesGroup): title = State(); price = State(); desc = State(); video = State()
@@ -704,7 +708,7 @@ async def sell(c: CallbackQuery, state: FSMContext):
     await state.clear()
     async with Session() as s:
         if not await feature_on(s, "sell"): return await c.answer("Selling is not open yet.", show_alert=True)
-    await show(c, SELL_RULES, kb([[("✅ I understand, continue", "sellgo")], [("📋 My submissions", "sellmy")], [("⬅️ Back", "more")]]))
+    await show(c, await sell_text(), kb([[("✅ I understand, continue", "sellgo")], [("📋 My submissions", "sellmy")], [("⬅️ Back", "more")]]))
 @xr.callback_query(F.data == "sellgo")
 async def sellgo(c: CallbackQuery, state: FSMContext):
     async with Session() as s: n = await s.scalar(select(func.count()).select_from(Submission).where(Submission.user_id == c.from_user.id, Submission.status == "pending"))
@@ -712,7 +716,7 @@ async def sellgo(c: CallbackQuery, state: FSMContext):
     await state.set_state(SL.title); await c.message.answer("What is the product? Send its name."); await c.answer()
 @xr.message(SL.title, F.text)
 async def sl1(m: Message, state: FSMContext):
-    if banned(m.text): await state.clear(); return await m.answer("Game accounts and login details cannot be sold here.\n\n" + SELL_RULES, reply_markup=kb([[("⬅️ Back", "more")]]))
+    if banned(m.text): await state.clear(); return await m.answer("Game accounts and login details cannot be sold here.", reply_markup=kb([[("⬅️ Back", "more")]]))
     await state.update_data(title=m.text[:120]); await state.set_state(SL.price); await m.answer("Your asking price in ₦ (or type negotiable).")
 @xr.message(SL.price, F.text)
 async def sl2(m: Message, state: FSMContext): await state.update_data(price=m.text[:40]); await state.set_state(SL.desc); await m.answer("Describe it briefly: condition and what is included.")
@@ -892,3 +896,45 @@ async def bfgo(c: CallbackQuery, state: FSMContext):
     async with Session() as s, s.begin(): await audit(s, c.from_user.id, "broadcast.feature", d["target"])
     await state.clear(); asyncio.create_task(blast(ids, c.from_user.id, "Broadcast", send))
     await c.message.answer(f"Sending to {len(ids)} people. I will tell you when it finishes."); await c.answer()
+
+# ---- owner edits the text people see after tapping Sell ----
+class SE(StatesGroup): text = State()
+@xr.callback_query(F.data == "asell")
+async def asell(c: CallbackQuery):
+    if not await need(c, "settings.edit"): return
+    await show(c, "💼 <b>Sell page</b>\nThis is what people see after tapping Sell. The rules line at the bottom is yours to reword.\n\n" + await sell_text(),
+               kb([[("✏️ Edit text", "aselt"), ("✏️ Edit rules line", "aselu")], [("♻️ Reset both", "aselr")], [("⬅️ Back", "ag:settings")]]))
+@xr.callback_query(F.data == "aselt")
+async def aselt(c: CallbackQuery, state: FSMContext):
+    if not await need(c, "settings.edit"): return
+    await state.set_state(SE.text); await c.message.answer("Send the new text for the Sell page (up to 700 characters)."); await c.answer()
+@xr.message(SE.text, F.text)
+async def se_text(m: Message, state: FSMContext):
+    async with Session() as s, s.begin():
+        if not await can(s, m.from_user.id, "settings.edit"): return await m.answer("Access denied")
+        r = await s.get(Setting, "sell_text")
+        if r: r.value = m.text[:700]
+        else: s.add(Setting(key="sell_text", value=m.text[:700]))
+        await audit(s, m.from_user.id, "sell.text")
+    await state.clear(); await m.answer("Saved.", reply_markup=kb([[("👀 Preview", "asell")]]))
+@xr.callback_query(F.data == "aselr")
+async def aselr(c: CallbackQuery):
+    if not await need(c, "settings.edit"): return
+    async with Session() as s, s.begin(): await s.execute(delete(Setting).where(Setting.key.in_(["sell_text", "sell_rules"]))); await audit(s, c.from_user.id, "sell.reset")
+    await c.answer("Reset to default", show_alert=True); await asell(c)
+
+class SU(StatesGroup): text = State()
+@xr.callback_query(F.data == "aselu")
+async def aselu(c: CallbackQuery, state: FSMContext):
+    if not await need(c, "settings.edit"): return
+    await state.set_state(SU.text); await c.message.answer("Send the new rules line shown at the bottom of the Sell page (20 to 300 characters). It cannot be left empty.\nListings are still reviewed by you, and posts that mention accounts, logins or passwords are blocked automatically."); await c.answer()
+@xr.message(SU.text, F.text)
+async def su_text(m: Message, state: FSMContext):
+    if not 20 <= len(m.text.strip()) <= 300: return await m.answer("Please send between 20 and 300 characters.")
+    async with Session() as s, s.begin():
+        if not await can(s, m.from_user.id, "settings.edit"): return await m.answer("Access denied")
+        r = await s.get(Setting, "sell_rules")
+        if r: r.value = m.text.strip()
+        else: s.add(Setting(key="sell_rules", value=m.text.strip()))
+        await audit(s, m.from_user.id, "sell.rules")
+    await state.clear(); await m.answer("Saved.", reply_markup=kb([[("👀 Preview", "asell")]]))

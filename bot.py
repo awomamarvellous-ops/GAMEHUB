@@ -39,7 +39,9 @@ class MenuWipe(BaseRequestMiddleware):
         prev = LASTMENU.get(chat) if live else None
         resp = await make_request(bot_, method)
         if live and (sending or editing):
-            mid = resp.result.message_id if sending else method.message_id
+            res = getattr(resp, "result", resp)        # some aiogram versions return the Message itself, others wrap it
+            mid = getattr(res, "message_id", None) if sending else method.message_id
+            if not mid: return resp
             if prev and prev != mid: asyncio.create_task(_wipe(chat, prev))
             LASTMENU[chat] = mid
             if len(LASTMENU) > 20000: LASTMENU.clear()
@@ -679,7 +681,7 @@ SUB = {"store": ("📦 Store", [("📦 Products", "aprod", "products.view"), ("�
        "people": ("👥 People", [("👮 Moderators", "amod", "moderators.manage"), ("🚫 Users", "aus", "users.manage"), ("📣 Broadcast", "abc", "announcements.send")]),
        "reports": ("📊 Reports", [("📈 Analytics", "ana", "analytics.view"), ("💰 Sales & profit", "rpt", "analytics.view"), ("🧾 Expenses", "aexp", "analytics.view"), ("📊 Overview", "aover", "analytics.view"), ("🧾 Audit log", "aaud", "audit.view")]),
        "settings": ("⚙️ Settings", [("🏦 Bank details", "abank", "bank.edit"), ("📜 Terms", "aterms", "bank.edit"), ("👋 Welcome", "awel", "settings.edit"),
-                                    ("🛠 Maintenance", "amaint", "settings.edit"), ("🧩 Custom pages", "apg", "pages.manage"), ("🎚 Features", "afeat", "features.toggle"),
+                                    ("🛠 Maintenance", "amaint", "settings.edit"), ("💼 Sell page", "asell", "settings.edit"), ("🧩 Custom pages", "apg", "pages.manage"), ("🎚 Features", "afeat", "features.toggle"),
                                     ("⚔️ 1v1 money", "asm", "stakes.settings"), ("🤝 Partner split", "apsplit", "partner.manage"), ("💾 Backup", "abk", "backup.manage")])}
 async def admin_kb(p):
     async with Session() as s:
