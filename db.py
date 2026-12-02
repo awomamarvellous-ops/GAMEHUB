@@ -53,6 +53,10 @@ class Product(Base):
     price: Mapped[int] = mapped_column(Integer)                  # NGN, or Stars when method = stars
     cost: Mapped[int] = mapped_column(Integer, default=0)        # what it costs the owner (profit tracking)
     stock: Mapped[int | None] = mapped_column(Integer)          # None = unlimited; 0 = sold out
+    allow_inst: Mapped[bool] = mapped_column(Boolean, default=False)     # installment plan offered
+    inst_days: Mapped[int] = mapped_column(Integer, default=30)          # days allowed to finish an installment plan
+    rent_price: Mapped[int | None] = mapped_column(Integer)              # rental price (None or 0 = not for rent)
+    rent_days: Mapped[int | None] = mapped_column(Integer)               # days one rental covers
     method: Mapped[str] = mapped_column(String(8))               # bank | stars
     description: Mapped[str | None] = mapped_column(Text)
     photo_id: Mapped[str | None] = mapped_column(String(300))    # Telegram file_id
@@ -79,6 +83,11 @@ class Order(Base):
     amount: Mapped[int] = mapped_column(Integer)                 # locked at creation
     cost: Mapped[int] = mapped_column(Integer, default=0)        # cost snapshot at purchase
     reminded: Mapped[bool] = mapped_column(Boolean, default=False)
+    plan: Mapped[str] = mapped_column(String(12), default="full")       # full | installment | rent
+    paid_amount: Mapped[int] = mapped_column(Integer, default=0)
+    due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))   # installment deadline or rental end
+    remind_state: Mapped[int] = mapped_column(Integer, default=0)       # 0 none, 1 three-day reminder sent, 2 one-day reminder sent
+    wa_id: Mapped[int | None] = mapped_column(Integer)                  # WhatsApp number assigned to this order
     currency: Mapped[str] = mapped_column(String(4))             # NGN | XTR
     status: Mapped[str] = mapped_column(String(24), default="AWAITING_PAYMENT")
     pay_ref: Mapped[str | None] = mapped_column(String(80), unique=True)  # duplicate protection
@@ -150,6 +159,7 @@ class Match(Base):
     payout: Mapped[int] = mapped_column(Integer, default=0)
     payout_status: Mapped[str] = mapped_column(String(8), default="none")
     payout_ref: Mapped[str | None] = mapped_column(String(80))
+    payout_receipt: Mapped[str | None] = mapped_column(String(300))     # transfer receipt sent to the winner
     a_ok: Mapped[bool] = mapped_column(Boolean, default=False)
     b_ok: Mapped[bool] = mapped_column(Boolean, default=False)
     a_claim: Mapped[str | None] = mapped_column(String(1))
@@ -165,6 +175,7 @@ class MPay(Base):
     ref: Mapped[str | None] = mapped_column(String(80), unique=True)
     receipt_id: Mapped[str | None] = mapped_column(String(300))
     reviewed_by: Mapped[int | None] = mapped_column(BigInteger)
+    refund_receipt: Mapped[str | None] = mapped_column(String(300))
 
 class Expense(Base):
     __tablename__ = "expenses"
@@ -237,6 +248,23 @@ class Submission(Base):
     reviewed_by: Mapped[int | None] = mapped_column(BigInteger)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
+class OrderPayment(Base):
+    __tablename__ = "order_payments"          # every payment received on WhatsApp, recorded one by one
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(Integer)
+    amount: Mapped[int] = mapped_column(Integer)
+    kind: Mapped[str] = mapped_column(String(12))          # full | down | installment | rent
+    by: Mapped[int | None] = mapped_column(BigInteger)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class WaContact(Base):
+    __tablename__ = "wa_contacts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    label: Mapped[str] = mapped_column(String(40))
+    number: Mapped[str] = mapped_column(String(20))        # digits with country code, e.g. 2348012345678
+    purpose: Mapped[str] = mapped_column(String(6), default="all")      # sell | shop | all
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+
 class Audit(Base):
     __tablename__ = "audit_logs"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -253,7 +281,7 @@ engine = create_async_engine(urlunsplit(_u._replace(query="")), pool_pre_ping=Tr
 Session = async_sessionmaker(engine, expire_on_commit=False)
 
 FEATURES = [("favourites","Favourites"),("featured","Featured products"),("new_arrivals","New arrivals"),
-            ("support","Customer support"),("tournaments","Tournaments"),("arena_1v1","1v1 challenges"),("creator_promo","Creator promotions (coming soon)"),("affiliate","Affiliate program"),("sell","Sell products")]
+            ("support","Customer support"),("tournaments","Tournaments"),("arena_1v1","1v1 challenges"),("creator_promo","Creator promotions (coming soon)"),("affiliate","Affiliate program"),("sell","Sell products"),("shop_whatsapp","Shop payments on WhatsApp")]
 
 async def init_db():
     async with engine.begin() as c:
@@ -271,6 +299,19 @@ async def init_db():
                   "CREATE UNIQUE INDEX IF NOT EXISTS ix_tentry_payref ON tournament_entries(pay_ref)",
                   "ALTER TABLE categories ADD COLUMN IF NOT EXISTS ranges VARCHAR(80)",
                   "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ",
+                  "ALTER TABLE products ADD COLUMN IF NOT EXISTS allow_inst BOOLEAN DEFAULT FALSE",
+                  "ALTER TABLE products ADD COLUMN IF NOT EXISTS inst_days INTEGER DEFAULT 30",
+                  "ALTER TABLE products ADD COLUMN IF NOT EXISTS rent_price INTEGER",
+                  "ALTER TABLE products ADD COLUMN IF NOT EXISTS rent_days INTEGER",
+                  "ALTER TABLE orders ADD COLUMN IF NOT EXISTS plan VARCHAR(12) DEFAULT 'full'",
+                  "ALTER TABLE orders ADD COLUMN IF NOT EXISTS paid_amount INTEGER DEFAULT 0",
+                  "ALTER TABLE orders ADD COLUMN IF NOT EXISTS due_at TIMESTAMPTZ",
+                  "ALTER TABLE orders ADD COLUMN IF NOT EXISTS remind_state INTEGER DEFAULT 0",
+                  "ALTER TABLE orders ADD COLUMN IF NOT EXISTS wa_id INTEGER",
+                  "ALTER TABLE matches ADD COLUMN IF NOT EXISTS payout_receipt VARCHAR(300)",
+                  "ALTER TABLE match_payments ADD COLUMN IF NOT EXISTS refund_receipt VARCHAR(300)",
+                  "CREATE INDEX IF NOT EXISTS ix_orders_due ON orders(status, due_at)",
+                  "CREATE INDEX IF NOT EXISTS ix_orderpay_order ON order_payments(order_id)",
                   "ALTER TABLE users ADD COLUMN IF NOT EXISTS alerts_ok BOOLEAN DEFAULT TRUE",
                   "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_nudge TIMESTAMPTZ",
                   "ALTER TABLE orders ADD COLUMN IF NOT EXISTS reminded BOOLEAN DEFAULT FALSE",

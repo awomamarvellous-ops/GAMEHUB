@@ -70,6 +70,43 @@ async def touch(uid):
     try:
         async with Session() as s, s.begin(): await s.execute(update(User).where(User.tg_id == uid).values(last_seen=now()))
     except Exception: logging.exception("last_seen")
+
+CAT = {"stake": "💳 STAKE PAYMENT", "verify": "🔎 MATCH TO VERIFY", "dispute": "⚖️ DISPUTE", "payout": "💸 PAYOUT DUE", "refund": "↩️ REFUND DUE", "fraud": "⚠️ FRAUD ALERT",
+       "order": "🛒 NEW ORDER", "plan_done": "✅ PLAN COMPLETED", "plan_late": "⏰ INSTALLMENT EXPIRED", "rent_late": "⏰ RENTAL OVERDUE"}
+_QUIET = {}      # (staff id, category) -> [time of last ping, suppressed count]
+async def _flush(i, cat, window, inbox):
+    await asyncio.sleep(window)
+    q = _QUIET.get((i, cat))
+    if q and q[1] > 0:
+        n = q[1]; q[1] = 0; q[0] = time.monotonic()
+        await safe_send(bot, i, text=f"<b>{CAT[cat]}</b>\n📬 {n} more waiting. Open the inbox to see them all.", reply_markup=kb([[inbox]]))
+async def notify(ids, cat, text, button=None, inbox=("📥 Inbox", "adm"), window=30):
+    """Every staff alert is labelled with its category. A burst in the same category is folded into one summary,
+    so 100 players acting at once never bury your chat."""
+    for i in ids:
+        q = _QUIET.setdefault((i, cat), [None, 0]); t = time.monotonic()
+        if q[0] is not None and t - q[0] < window:
+            q[1] += 1
+            if q[1] == 1: asyncio.create_task(_flush(i, cat, window, inbox))
+            continue
+        q[0] = t; q[1] = 0
+        await safe_send(bot, i, text=f"<b>{CAT[cat]}</b>\n{text}", reply_markup=kb([[button]]) if button else None)
+
+RULES = {   # key: (label, on by default). Every restriction can be switched in Admin > Settings > Restrictions
+    "sell_filter": ("Sell: block listings that mention accounts or logins", False),
+    "sell_limit": ("Sell: max 3 submissions waiting per person", False),
+    "sell_video": ("Sell: require a video (not only photos)", False),
+    "arena_adult": ("1v1: 18+ confirmation before stake matches", True),
+    "arena_bank": ("1v1: payout account needed before stake matches", True),
+    "arena_cap": ("1v1: max 3 active matches per person", True),
+    "arena_uid": ("1v1: one Free Fire ID per account, locked after first match", True),
+    "arena_evidence": ("1v1: reject evidence files used in another match", True)}
+async def _rules():
+    async with Session() as s: rows = {r.key: r.value for r in (await s.scalars(select(Setting).where(Setting.key.startswith("rs_")))).all()}
+    return {k: (rows.get("rs_" + k, "1" if d else "0") == "1") for k, (_, d) in RULES.items()}
+async def rules_state(): return await cached("rules", 5, _rules)
+async def rule_on(k): return (await rules_state())[k]
+def bust_rules(): _C.pop("rules", None)
 class Throttle(BaseMiddleware):          # rate limit, repeated-tap guard, block check, last-seen
     last: dict = {}; taps: dict = {}; cache: dict = {}; seen: dict = {}
     async def __call__(self, h, ev, data):
@@ -240,7 +277,9 @@ async def product(c: CallbackQuery):
     cur = "NGN" if p.method == "bank" else "XTR"
     txt = (f"✨ <b>{esc(p.name)}</b>\n" + (f"🏷 {esc(p.tier)}   " if p.tier else "") + f"🆔 <code>GH-P-{p.id:04d}</code>\n\n{esc(p.description or '')}\n\n"
            f"💰 <b>{money(p.price,cur)}</b>   {'⭐ Telegram Stars' if cur=='XTR' else '🏦 Bank transfer'}")
-    mk_ = kb([[("🛒 Order", f"buy:{p.id}"), ("💔 Unfavourite" if fav else "❤️ Favourite", f"fv:{p.id}")], [("⬅️ Back","mk")]])
+    if p.allow_inst: txt += "\n📅 Installments available (pay 50% to start)"
+    if p.rent_price: txt += f"\n🔁 Rent from ₦{p.rent_price:,} for {p.rent_days or 1} day(s)"
+    mk_ = kb([[("🛒 Buy", f"buy:{p.id}"), ("💔 Unfavourite" if fav else "❤️ Favourite", f"fv:{p.id}")], [("⬅️ Back","mk")]])
     if p.video_id: await c.message.answer_video(p.video_id, caption=txt[:1024], reply_markup=mk_)
     elif p.photo_id: await c.message.answer_photo(p.photo_id, caption=txt[:1024], reply_markup=mk_)
     else: await c.message.answer(txt, reply_markup=mk_)
@@ -258,6 +297,8 @@ async def fv(c: CallbackQuery):
 class Pay(StatesGroup): ref = State(); receipt = State()
 @r.callback_query(F.data.startswith("buy:"))
 async def buy(c: CallbackQuery):
+    from shop import wa_mode, buy_plans          # late import: shop imports this module
+    if await wa_mode(int(c.data[4:])): return await buy_plans(c)      # WhatsApp checkout with payment plans
     fresh = False
     async with Session() as s, s.begin():
         p = await s.get(Product, int(c.data[4:]))
@@ -334,7 +375,7 @@ async def notify_reviewers(o):
         ids = {settings.owner_id} | set(await s.scalars(select(UserPermission.tg_id).where(UserPermission.perm == "payments.review")))
     for i in ids: await safe_send(bot, i, text=f"💳 Payment submitted for <b>{o.ref}</b>", reply_markup=kb([[("Open", f"ao:{o.id}")]]))
 
-@r.callback_query(F.data == "my")
+@r.callback_query(F.data == "my_old")
 async def my(c: CallbackQuery):
     async with Session() as s: os_ = (await s.scalars(select(Order).where(Order.user_id == c.from_user.id).order_by(Order.id.desc()).limit(15))).all()
     t = "\n".join(f"{o.ref} · {esc(o.product_name)} · {o.status.replace('_',' ').title()}" for o in os_) or "No orders yet."
@@ -503,11 +544,13 @@ async def aprod(c: CallbackQuery):
 async def pm(c: CallbackQuery):
     if not await need(c, "products.view"): return
     async with Session() as s: p = await s.get(Product, int(c.data[3:]))
-    await show(c, f"<b>{esc(p.name)}</b> · {p.status} · {'featured' if p.featured else ''} · stock {p.stock if p.stock is not None else '∞'} · cost {p.cost}", kb([
+    await show(c, f"<b>{esc(p.name)}</b> · {p.status} · {'featured' if p.featured else ''} · stock {p.stock if p.stock is not None else '∞'} · cost {p.cost} · plan {'✅' if p.allow_inst else '—'} · rent {p.rent_price or '—'}", kb([
         [("Publish", f"ps:{p.id}:published"), ("Unpublish", f"ps:{p.id}:unavailable")],
         [("Archive", f"ps:{p.id}:archived"), ("⭐ Feature on/off", f"ps:{p.id}:feat")],
         [("✏️ Name", f"pe:{p.id}:name"), ("✏️ Price", f"pe:{p.id}:price"), ("✏️ Description", f"pe:{p.id}:description")],
         [("✏️ Cost", f"pe:{p.id}:cost"), ("📦 Stock", f"pe:{p.id}:stock")],
+        [("📅 Installments on/off", f"ps:{p.id}:inst"), ("🕒 Plan days", f"pe:{p.id}:inst_days")],
+        [("🔁 Rent price", f"pe:{p.id}:rent_price"), ("📆 Rent days", f"pe:{p.id}:rent_days")],
         [("🗑 Delete", f"pd:{p.id}")]]))
 @r.callback_query(F.data.startswith("ps:"))
 async def ps(c: CallbackQuery):
@@ -517,6 +560,7 @@ async def ps(c: CallbackQuery):
     async with Session() as s, s.begin():
         p = await s.get(Product, int(pid))
         if val == "feat": p.featured = not p.featured
+        elif val == "inst": p.allow_inst = not p.allow_inst
         else: p.status = val
         await audit(s, c.from_user.id, "product.update", pid, {"to": val})
     await c.answer("Done")
@@ -651,6 +695,7 @@ async def amaint(c: CallbackQuery):
     MAINT[1] = 0.0
     await c.answer("Maintenance ON" if on else "Maintenance OFF", show_alert=True)
 
+INTF = ("price", "cost", "stock", "inst_days", "rent_price", "rent_days")     # fields edited as whole numbers
 class Edit(StatesGroup): val = State()
 @r.callback_query(F.data.startswith("pe:"))
 async def pe(c: CallbackQuery, state: FSMContext):
@@ -661,11 +706,11 @@ async def pe(c: CallbackQuery, state: FSMContext):
 @r.message(Edit.val, F.text)
 async def pe_val(m: Message, state: FSMContext):
     d = await state.get_data(); f = d["field"]
-    if f in ("price", "cost", "stock") and not m.text.isdigit(): return await m.answer("Send a whole number.")
+    if f in INTF and not m.text.isdigit(): return await m.answer("Send a whole number.")
     async with Session() as s, s.begin():
         if not await can(s, m.from_user.id, "products.edit"): return await m.answer("Access denied")
         p = await s.get(Product, d["pid"])
-        setattr(p, f, int(m.text) if f in ("price", "cost", "stock") else m.text[:3000 if f == "description" else 120])
+        setattr(p, f, int(m.text) if f in INTF else m.text[:3000 if f == "description" else 120])
         await audit(s, m.from_user.id, "product.edit", p.id, {"field": f})
     await state.clear(); await m.answer("Updated. Existing orders keep their original price.")
 
@@ -676,23 +721,26 @@ GROUPS = [("📦 Store", "ag:store", {"products.view", "products.create", "categ
           ("⚙️ Settings", "ag:settings", {"settings.edit", "bank.edit", "pages.manage", "features.toggle", "backup.manage", "stakes.settings", "partner.manage"})]
 SUB = {"store": ("📦 Store", [("📦 Products", "aprod", "products.view"), ("➕ New product", "anew", "products.create"), ("🗂 Categories", "acat", "categories.manage"), ("💼 Seller submissions", "sl", "sellers.review")]),
        "events": ("🏆 Events", [("🏆 Tournaments", "atour", "tournaments.manage")]),
-       "arena": ("⚔️ 1v1", [("🔎 Verification", "vvl", "arena.manage"), ("📎 Evidence", "veq", "arena.manage"), ("⚖️ Disputes", "vq", "arena.manage"),
+       "arena": ("⚔️ 1v1", [("📥 Inbox", "vin", "arena.manage"), ("🔎 Verification", "vvl", "arena.manage"), ("📎 Evidence", "veq", "arena.manage"), ("⚖️ Disputes", "vq", "arena.manage"),
                             ("📜 Match history", "vhl", "arena.manage"), ("💸 Payouts & refunds", "pol", "arena.manage")]),
        "people": ("👥 People", [("👮 Moderators", "amod", "moderators.manage"), ("🚫 Users", "aus", "users.manage"), ("📣 Broadcast", "abc", "announcements.send")]),
        "reports": ("📊 Reports", [("📈 Analytics", "ana", "analytics.view"), ("💰 Sales & profit", "rpt", "analytics.view"), ("🧾 Expenses", "aexp", "analytics.view"), ("📊 Overview", "aover", "analytics.view"), ("🧾 Audit log", "aaud", "audit.view")]),
        "settings": ("⚙️ Settings", [("🏦 Bank details", "abank", "bank.edit"), ("📜 Terms", "aterms", "bank.edit"), ("👋 Welcome", "awel", "settings.edit"),
-                                    ("🛠 Maintenance", "amaint", "settings.edit"), ("💼 Sell page", "asell", "settings.edit"), ("🧩 Custom pages", "apg", "pages.manage"), ("🎚 Features", "afeat", "features.toggle"),
+                                    ("🛠 Maintenance", "amaint", "settings.edit"), ("💼 Sell page", "asell", "settings.edit"), ("🚦 Restrictions", "ars", "settings.edit"), ("💬 WhatsApp numbers", "wal", "settings.edit"), ("🧩 Custom pages", "apg", "pages.manage"), ("🎚 Features", "afeat", "features.toggle"),
                                     ("⚔️ 1v1 money", "asm", "stakes.settings"), ("🤝 Partner split", "apsplit", "partner.manage"), ("💾 Backup", "abk", "backup.manage")])}
 async def admin_kb(p):
     async with Session() as s:
         pay = (await s.scalar(select(func.count()).select_from(Order).where(Order.status.in_(["PAYMENT_SUBMITTED", "UNDER_REVIEW"])))) \
             + (await s.scalar(select(func.count()).select_from(TEntry).where(TEntry.status == "submitted"))) + (await s.scalar(select(func.count()).select_from(MPay).where(MPay.status == "submitted")))
-        dis = await s.scalar(select(func.count()).select_from(Match).where(Match.status == "DISPUTED"))
+        dis = (await s.scalar(select(func.count()).select_from(Match).where(Match.status.in_(["DISPUTED", "VERIFYING"])))) + (await s.scalar(select(func.count()).select_from(Match).where(Match.payout_status == "due"))) \
+            + (await s.scalar(select(func.count()).select_from(MPay).where(MPay.status.in_(["submitted", "refund_due"]))))
+        ordn = await s.scalar(select(func.count()).select_from(Order).where(Order.status.in_(["AWAITING_PAYMENT", "INSTALLMENT_OVERDUE", "RENT_OVERDUE"]), Order.wa_id.is_not(None)))
     bd = lambda n: f" ({n})" if n else ""
     rows = []
     if "payments.review" in p: rows.append([(f"💳 Payments{bd(pay)}", "apay")])
     if "partner.view" in p: rows.append([("💼 My earnings", "myearn")])
-    if "arena.manage" in p: rows.append([(f"⚔️ 1v1 disputes{bd(dis)}", "vq")])
+    if "orders.manage" in p: rows.append([(f"🧾 Orders{bd(ordn)}", "oh")])
+    if "arena.manage" in p: rows.append([(f"⚔️ 1v1 Inbox{bd(dis)}", "vin")])
     g = [(l, cb) for l, cb, req in GROUPS if p & req]
     rows += [g[i:i + 2] for i in range(0, len(g), 2)]
     rows.append([("⬅️ Main menu", "home")])

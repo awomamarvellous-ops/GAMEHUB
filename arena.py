@@ -10,9 +10,9 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 from sqlalchemy import select, update, func, or_, and_
 from sqlalchemy.exc import IntegrityError
-from bot import bot, kb, show, esc, safe_send, need, Throttle, mark_valid, notify_valid
+from bot import bot, kb, show, esc, safe_send, need, Throttle, mark_valid, notify_valid, rule_on, notify
 from config import settings
-from db import Session, Player, Match, MPay, Evidence, Feature, Setting, User, UserPermission, now
+from db import Session, Player, Match, MPay, Evidence, Feature, Setting, User, UserPermission, Audit, now
 from perms import audit
 
 ar = Router()
@@ -62,12 +62,12 @@ async def uid_val(m: Message, state: FSMContext):
     if not (t.isdigit() and 6 <= len(t) <= 14): return await m.answer("That does not look like a Free Fire UID. Send numbers only.")
     async with Session() as s, s.begin():
         clash = await s.scalar(select(func.count()).select_from(Player).where(Player.ff_uid == t, Player.tg_id != m.from_user.id))
-        if clash:                                     # one Free Fire account can belong to one Telegram account only
+        if clash and await rule_on("arena_uid"):    # one Free Fire account can belong to one Telegram account only
             await audit(s, m.from_user.id, "arena.uid_clash", t); ids = await ids_with(s, "arena.manage")
-            for i in ids: await safe_send(bot, i, text=f"⚠️ Fraud check: UID {t} was submitted by a second Telegram account ({m.from_user.id}).")
+            await notify(ids, "fraud", f"Free Fire ID <code>{t}</code> was submitted by a second Telegram account (<code>{m.from_user.id}</code>).", None, ("📥 Inbox", "vin"))
             return await m.answer("That Free Fire ID is already registered to another account. Contact support if this is your ID.")
         p = await s.get(Player, m.from_user.id)
-        if p and p.ff_uid != t:
+        if p and p.ff_uid != t and await rule_on("arena_uid"):
             played = await s.scalar(select(func.count()).select_from(Match).where(or_(Match.a_id == m.from_user.id, Match.b_id == m.from_user.id)))
             if played: return await m.answer("Your Free Fire ID is locked after your first match. Contact support to change it.")
         if p: p.ff_uid = t
@@ -95,17 +95,18 @@ async def stake_block(uid):
     """The only extra rule for stake matches: a saved payout account, so the winner can be credited. Returns (text, markup) or None."""
     async with Session() as s:
         u = await s.get(User, uid); p = await s.get(Player, uid)
-    if not p or not p.bank:
+    if (not p or not p.bank) and await rule_on("arena_bank"):
         return "Save your payout account first, so the winner can be credited. Tap below.", kb([[("🏦 Payout account", "pb")]])
     return None
 async def reused(uq, mid, uid):
     """Evidence already used in another match is rejected and staff are alerted."""
-    if not uq: return False
+    if not uq or not await rule_on("arena_evidence"): return False
     async with Session() as s:
         n = await s.scalar(select(func.count()).select_from(Evidence).where(Evidence.uq == uq, Evidence.match_id != mid))
         if n: ids = await ids_with(s, "arena.manage")
     if n:
-        for i in ids: await safe_send(bot, i, text=f"⚠️ Fraud check: user {uid} re-used an evidence file from another match (now in M-{mid}).")
+        async with Session() as s2, s2.begin(): await audit(s2, uid, "arena.evidence_reuse", mid)
+        await notify(ids, "fraud", f"User <code>{uid}</code> re-used an evidence file from another match (now in match #{mid}).", None, ("📥 Inbox", "vin"))
     return bool(n)
 async def need_uid(c):
     async with Session() as s: p = await s.get(Player, c.from_user.id)
@@ -120,7 +121,7 @@ async def v1c(c: CallbackQuery, state: FSMContext):
     if not await need_uid(c): return
     async with Session() as s:
         n = await s.scalar(select(func.count()).select_from(Match).where(Match.status.in_(ACTIVE), or_(Match.a_id == c.from_user.id, Match.b_id == c.from_user.id)))
-    if n >= 3: return await c.answer("Finish your current matches first (max 3).", show_alert=True)
+    if n >= 3 and await rule_on("arena_cap"): return await c.answer("Finish your current matches first (max 3).", show_alert=True)
     await state.set_state(NM.rules)
     await c.message.answer("Describe the match rules.\nExample: <i>Clash Squad 1v1, Bermuda, best of 3, no gloo wall</i>"); await c.answer()
 @ar.message(NM.rules, F.text)
@@ -139,7 +140,7 @@ async def nm_stake(m: Message, state: FSMContext):
     if v:
         why = await stake_block(m.from_user.id)
         if why: return await m.answer(why[0], reply_markup=why[1])
-    if v and not p.adult_ok: return await m.answer(ADULT, reply_markup=kb([[("✅ I am 18+", "v1ok")]]))
+    if v and not p.adult_ok and await rule_on("arena_adult"): return await m.answer(ADULT, reply_markup=kb([[("✅ I am 18+", "v1ok")]]))
     await make_match(m, state, v)
 async def make_match(m: Message, state: FSMContext, stake: int):
     d = await state.get_data()
@@ -167,7 +168,7 @@ async def jm_code(m: Message, state: FSMContext):
         if x.stake:
             why = await stake_block(m.from_user.id)
             if why: return await m.answer(why[0], reply_markup=why[1])
-        if x.stake and not p.adult_ok: return await m.answer(f"This match has a {n_(x.stake)} stake. " + ADULT, reply_markup=kb([[("✅ I am 18+", "v1ok")]]))
+        if x.stake and not p.adult_ok and await rule_on("arena_adult"): return await m.answer(f"This match has a {n_(x.stake)} stake. " + ADULT, reply_markup=kb([[("✅ I am 18+", "v1ok")]]))
         r = await s.execute(update(Match).where(Match.id == x.id, Match.status == "OPEN", Match.b_id.is_(None)).values(b_id=m.from_user.id, b_uid=p.ff_uid, status="CONFIRMING"))
         if r.rowcount != 1: return await m.answer("That match is no longer open.")
         await audit(s, m.from_user.id, "arena.join", x.id); who = await name(s, m.from_user.id)
@@ -296,7 +297,8 @@ async def sp_receipt(m: Message, state: FSMContext):
             await audit(s, m.from_user.id, "arena.stake_submit", d["mid"]); ids = await ids_with(s, "payments.review")
     except IntegrityError: return await m.answer("This reference was already used. Check it and try again.")
     await state.clear(); await m.answer("Submitted. A person will verify it against the bank record.")
-    for i in ids: await safe_send(bot, i, text="💳 1v1 stake payment submitted", reply_markup=kb([[("Open", f"sq:{d['mid']}:{m.from_user.id}")]]))
+    async with Session() as s: x = await s.get(Match, d["mid"])
+    await notify(ids, "stake", f"{tag(x)} · {n_(x.stake)} · player <code>{m.from_user.id}</code>", ("Open", f"sq:{d['mid']}:{m.from_user.id}"), ("📥 Stake payments", "vsl"))
 @ar.callback_query(F.data.startswith("sq:"))
 async def sq(c: CallbackQuery):
     if not await need(c, "payments.review"): return
@@ -411,10 +413,10 @@ async def apply_claim(uid, mid, claim):
         for u in (m.a_id, m.b_id): await safe_send(bot, u, text=f"🏆 <b>{tag(m)}</b> confirmed. Winner: <b>{wn}</b>", reply_markup=kb([back_btn(mid)]))
     elif outcome == "verifying":
         for u in (m.a_id, m.b_id): await safe_send(bot, u, text=f"🔎 {tag(m)}: both results agree. An administrator will verify before payout.")
-        for u in ids: await safe_send(bot, u, text=f"🔎 Match to verify: {tag(m)}", reply_markup=kb([[("Review", f"vv:{mid}")]]))
+        await notify(ids, "verify", f"{tag(m)} · {n_(m.stake)} stake · both results agree", ("Review", f"vv:{mid}"), ("📥 To verify", "vvl"))
     elif outcome == "disputed":
         for u in (m.a_id, m.b_id): await safe_send(bot, u, text=f"⚖️ {tag(m)}: your results do not match. An administrator will review the evidence.")
-        for u in ids: await safe_send(bot, u, text=f"⚖️ Dispute on {tag(m)}", reply_markup=kb([[("Review", f"vz:{mid}")]]))
+        await notify(ids, "dispute", f"{tag(m)} · results do not match", ("Review", f"vz:{mid}"), ("📥 Disputes", "vq"))
     else:
         o = m.b_id if uid == m.a_id else m.a_id
         await safe_send(bot, o, text=f"📣 Your opponent reported the result of {tag(m)}. Please report yours.", reply_markup=kb([back_btn(mid)]))
@@ -427,7 +429,7 @@ async def vd(c: CallbackQuery):
         r = await s.execute(update(Match).where(Match.id == mid, Match.status == "LIVE").values(status="DISPUTED"))
         if r.rowcount != 1: return await c.answer("This match cannot be disputed now.", show_alert=True)
         await audit(s, c.from_user.id, "arena.dispute", mid); ids = await ids_with(s, "arena.manage")
-    for u in ids: await safe_send(bot, u, text=f"⚖️ Dispute raised on {tag(m)}", reply_markup=kb([[("Review", f"vz:{mid}")]]))
+    await notify(ids, "dispute", f"{tag(m)} · raised by a player", ("Review", f"vz:{mid}"), ("📥 Disputes", "vq"))
     await c.answer("Sent to the administrators."); t, mk = await render(mid, c.from_user.id); await show(c, t, mk)
 
 # ---------------- admin: verification, evidence, disputes, history, payouts ----------------
@@ -495,7 +497,7 @@ async def vk(c: CallbackQuery):
     await safe_send(bot, lose, text=f"✅ {tag(m)} verified. Better luck next time.")
     await safe_send(bot, m.winner_id, text=f"🏆 {tag(m)} verified. You won! Your payout is {n_(m.payout)}." + ("" if w.bank else "\nSend your payout account so we can pay you."),
                     reply_markup=kb([[("🏦 Payout account", "pb")]]) if not w.bank else None)
-    for u in ids: await safe_send(bot, u, text=f"💸 Payout due: {n_(m.payout)} for {tag(m)}", reply_markup=kb([[("Open", f"po:{mid}")]]))
+    await notify(ids, "payout", f"{tag(m)} · pay the winner {n_(m.payout)}", ("Open", f"po:{mid}"), ("📥 Payouts", "pol"))
     await c.answer("Verified. Payout is now due."); await vvl(c)
 @ar.callback_query(F.data.startswith("vs:"))
 async def vs(c: CallbackQuery):
@@ -529,11 +531,11 @@ async def vr(c: CallbackQuery):
     msg = f"⚖️ {tag(m)} decided by an administrator. Winner: <b>{wn}</b>" if wn else f"⚖️ {tag(m)} was voided by an administrator." + (" Your stake will be refunded." if m.stake else "")
     for u in (m.a_id, m.b_id): await safe_send(bot, u, text=msg)
     if m.stake:
-        for u in ids: await safe_send(bot, u, text=("💸 Payout due" if wn else "↩️ Refunds due") + f" for {tag(m)}", reply_markup=kb([[("Open", "pol")]]))
+        await notify(ids, "payout" if wn else "refund", f"{tag(m)} · {n_(m.stake)} stake", ("Open", "pol"), ("📥 Payouts and refunds", "pol"))
     await c.answer("Done"); await vq(c)
 
 # ---------------- payouts and refunds (staff pay by bank, then mark done) ----------------
-class PO(StatesGroup): ref = State()
+class PO(StatesGroup): ref = State(); receipt = State()
 @ar.callback_query(F.data == "pol")
 async def pol(c: CallbackQuery):
     if not await need(c, "arena.manage"): return
@@ -567,20 +569,60 @@ async def rf2(c: CallbackQuery, state: FSMContext):
     await c.message.answer("Send the bank transfer reference for this refund."); await c.answer()
 @ar.message(PO.ref, F.text)
 async def po_ref(m: Message, state: FSMContext):
-    d = await state.get_data()
+    await state.update_data(ref=m.text[:80]); await state.set_state(PO.receipt)
+    await m.answer("Now send the transfer receipt (photo or file) so the player can see it, or - to skip.")
+@ar.message(PO.receipt, F.photo | F.document | F.text)
+async def po_receipt(m: Message, state: FSMContext):
+    d = await state.get_data(); fid = kind = None
+    if m.photo: fid, kind = m.photo[-1].file_id, "photo"
+    elif m.document: fid, kind = m.document.file_id, "document"
+    elif not (m.text and m.text.strip() == "-"): return await m.answer("Send a photo or file of the receipt, or -")
+    ref = d["ref"]
     async with Session() as s, s.begin():
         if not await can_arena(s, m.from_user.id): return await m.answer("Access denied")
         x = await s.get(Match, d["mid"])
         if d["kind"] == "po":
-            r = await s.execute(update(Match).where(Match.id == d["mid"], Match.payout_status == "due").values(payout_status="paid", payout_ref=m.text[:80])); who = x.winner_id; txt = f"💸 Your payout of {n_(x.payout)} for {tag(x)} has been sent. Ref: {esc(m.text[:80])}"
+            r = await s.execute(update(Match).where(Match.id == d["mid"], Match.payout_status == "due").values(payout_status="paid", payout_ref=ref, payout_receipt=fid)); who = x.winner_id
+            txt = f"💸 Your payout of {n_(x.payout)} for {tag(x)} has been sent. Ref: {esc(ref)}"
         else:
-            r = await s.execute(update(MPay).where(MPay.match_id == d["mid"], MPay.user_id == d["uid"], MPay.status == "refund_due").values(status="refunded", ref=None)); who = d["uid"]; txt = f"↩️ Your stake of {n_(x.stake)} for {tag(x)} has been refunded. Ref: {esc(m.text[:80])}"
+            r = await s.execute(update(MPay).where(MPay.match_id == d["mid"], MPay.user_id == d["uid"], MPay.status == "refund_due").values(status="refunded", refund_receipt=fid)); who = d["uid"]
+            txt = f"↩️ Your stake of {n_(x.stake)} for {tag(x)} has been refunded. Ref: {esc(ref)}"
         if r.rowcount != 1: await state.clear(); return await m.answer("Already marked.")
-        await audit(s, m.from_user.id, f"arena.{d['kind']}_done", d["mid"], {"ref": m.text[:80]})
-    await state.clear(); await safe_send(bot, who, text=txt); await m.answer("Recorded.", reply_markup=kb([[("💸 Payouts", "pol")]]))
+        await audit(s, m.from_user.id, f"arena.{d['kind']}_done", d["mid"], {"ref": ref, "receipt": bool(fid)})
+    await state.clear(); await safe_send(bot, who, text=txt)
+    if fid: await safe_send(bot, who, {"photo": "send_photo", "document": "send_document"}[kind], **{kind: fid}, caption="🧾 Transfer receipt")
+    await m.answer("Recorded. The player received the receipt." if fid else "Recorded.", reply_markup=kb([[("💸 Payouts", "pol")]]))
 async def can_arena(s, uid):
     from perms import can
     return await can(s, uid, "arena.manage")
+
+
+# ---------------- admin inbox: every 1v1 task in one place, grouped by category ----------------
+@ar.callback_query(F.data == "vin")
+async def vin(c: CallbackQuery):
+    if not await need(c, "arena.manage"): return
+    async with Session() as s:
+        cnt = lambda q: s.scalar(q)
+        st = await cnt(select(func.count()).select_from(MPay).where(MPay.status == "submitted"))
+        ver = await cnt(select(func.count()).select_from(Match).where(Match.status == "VERIFYING"))
+        dis = await cnt(select(func.count()).select_from(Match).where(Match.status == "DISPUTED"))
+        pay = await cnt(select(func.count()).select_from(Match).where(Match.payout_status == "due"))
+        ref = await cnt(select(func.count()).select_from(MPay).where(MPay.status == "refund_due"))
+        fr = await cnt(select(func.count()).select_from(Audit).where(Audit.action.in_(["arena.uid_clash", "arena.evidence_reuse"]), Audit.at > now() - timedelta(days=7)))
+    b = lambda n: f" ({n})" if n else ""
+    await show(c, "📥 <b>1v1 inbox</b>\nEvery task, grouped. Open one group at a time.", kb([[(f"💳 Stake payments{b(st)}", "vsl"), (f"🔎 To verify{b(ver)}", "vvl")], [(f"⚖️ Disputes{b(dis)}", "vq"), (f"💸 Payouts{b(pay)}", "pol")],
+               [(f"↩️ Refunds{b(ref)}", "pol"), (f"⚠️ Fraud alerts{b(fr)}", "vfl")], [("📎 Evidence", "veq"), ("📜 Match history", "vhl")], [("⬅️ Back", "adm")]]))
+@ar.callback_query(F.data == "vsl")
+async def vsl(c: CallbackQuery):
+    if not await need(c, "payments.review"): return
+    async with Session() as s: rows = (await s.execute(select(MPay, Match.code, Match.stake).join(Match, Match.id == MPay.match_id).where(MPay.status == "submitted").order_by(MPay.match_id).limit(30))).all()
+    await show(c, "💳 <b>Stake payments to check</b>" if rows else "No stake payments waiting. 🎉", kb([[(f"M-{cd} · {n_(sk)} · player {p.user_id}", f"sq:{p.match_id}:{p.user_id}")] for p, cd, sk in rows] + [[("⬅️ Back", "vin")]]))
+@ar.callback_query(F.data == "vfl")
+async def vfl(c: CallbackQuery):
+    if not await need(c, "arena.manage"): return
+    async with Session() as s: rows = (await s.scalars(select(Audit).where(Audit.action.in_(["arena.uid_clash", "arena.evidence_reuse"])).order_by(Audit.id.desc()).limit(15))).all()
+    lab = {"arena.uid_clash": "Free Fire ID used by a second account", "arena.evidence_reuse": "Evidence file reused"}
+    await show(c, "⚠️ <b>Fraud alerts</b>\n" + ("\n".join(f"{a.at:%d %b %H:%M} · {lab[a.action]} · user <code>{a.actor}</code> · {esc(a.target or '')}" for a in rows) or "None. 🎉"), kb([[("⬅️ Back", "vin")]]))
 
 # ---------------- housekeeping (called by the background loop) ----------------
 async def sweep():

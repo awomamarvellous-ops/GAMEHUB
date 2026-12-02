@@ -1,15 +1,16 @@
 """Finance and safety tools: users (suspend/block), sales + profit reports, expenses, backup/restore,
 1v1 money settings, tournament results + leaderboard + registrations."""
-import asyncio, io, json, random, secrets
+import asyncio, io, json, random, re, secrets
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from aiogram import Router, F
+from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message, BufferedInputFile, InlineKeyboardButton as B, InlineKeyboardMarkup as M
 from sqlalchemy import select, func, text, update, delete, or_, and_, DateTime
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from bot import bot, kb, show, esc, safe_send, need, Throttle, acat, feature_on, cached
+from bot import bot, kb, show, esc, safe_send, need, Throttle, acat, feature_on, cached, rule_on, rules_state, bust_rules, RULES
 from config import settings
 from db import *
 from perms import audit, can
@@ -73,7 +74,7 @@ async def rpd(c: CallbackQuery):
     label = {1: "Today", 7: "Last 7 days", 30: "Last 30 days"}[d]
     t = (f"💰 <b>{label}</b>\n\n🛍 Shop: {x['sn']} sales · revenue {n_(x['sr'])} · cost {n_(x['sc'])}\n"
          f"🏆 Tournaments settled: {x['tn']} · fees {n_(x['tf'])} − prizes {n_(x['tp'])} − event costs {n_(x['tc'])}\n"
-         f"⚔️ 1v1 commission: {n_(x['fee'])}\n🧾 Other expenses: {n_(x['exp'])}\n\n<b>Revenue {n_(x['rev'])}\nCosts {n_(x['cost'])}\nNet profit {n_(x['profit'])}</b>")
+         f"🔁 Rentals: {n_(x['rent'])}\n⚔️ 1v1 commission: {n_(x['fee'])}\n🧾 Other expenses: {n_(x['exp'])}\n\n<b>Revenue {n_(x['rev'])}\nCosts {n_(x['cost'])}\nNet profit {n_(x['profit'])}</b>")
     if st[0]: t += f"\n\n⭐ Stars shop: {st[0]} sales · {st[1]} ★ revenue · {st[2]} ★ cost · {st[1] - st[2]} ★ profit"
     t += f"\n\n💼 Tournament money held, not yet settled (NOT profit): {n_(x['held'])}\n<i>1v1 stakes belong to the players, so only the commission counts.</i>"
     await show(c, t, kb([[("⬅️ Back", "rpt")]]))
@@ -293,8 +294,9 @@ async def calc(s, start):
     held = await s.scalar(select(func.coalesce(func.sum(TEntry.amount), 0)).select_from(TEntry).join(Tournament, Tournament.id == TEntry.tournament_id).where(Tournament.settled.is_not(True), TEntry.status == "confirmed"))
     fee = await s.scalar(select(func.coalesce(func.sum(Match.fee), 0)).where(Match.status == "COMPLETED", Match.stake > 0, Match.created_at >= start))
     exp = await s.scalar(select(func.coalesce(func.sum(Expense.amount), 0)).where(Expense.at >= start))
-    rev = sr + tf + fee; cost = sc_ + tp + tc_ + exp
-    return dict(sn=sn, sr=sr, sc=sc_, tn=len(ts), tf=tf, tp=tp, tc=tc_, held=held, fee=fee, exp=exp, rev=rev, cost=cost, profit=rev - cost)
+    rent = await s.scalar(select(func.coalesce(func.sum(OrderPayment.amount), 0)).where(OrderPayment.kind == "rent", OrderPayment.at >= start))
+    rev = sr + tf + fee + rent; cost = sc_ + tp + tc_ + exp
+    return dict(rent=rent, sn=sn, sr=sr, sc=sc_, tn=len(ts), tf=tf, tp=tp, tc=tc_, held=held, fee=fee, exp=exp, rev=rev, cost=cost, profit=rev - cost)
 async def pnums(s):
     pid = await s.get(Setting, "partner_id"); pc = await s.get(Setting, "partner_pct")
     pid = int(pid.value) if pid else None; pct = (int(pc.value) if pc else 40) if pid else 0     # no partner set: the owner keeps 100%
@@ -693,13 +695,14 @@ async def affiliate_job():
 
 # ================= selling: video submission -> owner review -> one-to-one chat =================
 SELL_DEFAULT = ("💼 <b>Sell a product</b>\nYou can sell gaming gear, accessories and services.\n\n"
-                "You send a <b>full video</b> of the product. Our team reviews it and, if approved, talks with you here.")
+                "Chat with our team on WhatsApp. They will look at your product and guide you through listing it.")
 SELL_FIXED = "✅ We list gaming gear, accessories and services. Anything game publishers or our terms do not allow will be declined."
 async def sell_text():
     async with Session() as s: r = await s.get(Setting, "sell_text"); u = await s.get(Setting, "sell_rules")
     return (esc(r.value) if r else SELL_DEFAULT) + "\n\n" + (esc(u.value) if u else SELL_FIXED)
-BANNED = ("account", "login", "password", "passcode")
-banned = lambda t: any(w in t.lower() for w in BANNED)
+BAD = re.compile(r"\b(accounts?|logins?|passwords?|passcodes?)\b", re.I)      # whole words only, so ordinary words never trigger it
+async def blocked(t): return await rule_on("sell_filter") and bool(BAD.search(t))     # off by default: switch it in Admin > Restrictions
+SENDER = {"video": "send_video", "photo": "send_photo", "document": "send_document"}
 class SL(StatesGroup): title = State(); price = State(); desc = State(); video = State()
 class SR(StatesGroup): why = State()
 async def staff_ids(s, perm): return {settings.owner_id} | set(await s.scalars(select(UserPermission.tg_id).where(UserPermission.perm == perm)))
@@ -708,33 +711,43 @@ async def sell(c: CallbackQuery, state: FSMContext):
     await state.clear()
     async with Session() as s:
         if not await feature_on(s, "sell"): return await c.answer("Selling is not open yet.", show_alert=True)
-    await show(c, await sell_text(), kb([[("✅ I understand, continue", "sellgo")], [("📋 My submissions", "sellmy")], [("⬅️ Back", "more")]]))
+    from shop import contacts_for, wa_url          # late import: shop imports bot, not this module
+    cs = await contacts_for("sell")
+    rows = [[B(text=f"💬 {x.label}", url=wa_url(x.number, "Hello GAMEHUB, I want to sell a product."))] for x in cs[:6]] or [[B(text="💬 Support", callback_data="sup")]]
+    await show(c, await sell_text() + ("\n\nTap a number to chat with us on WhatsApp." if cs else "\n\n<i>No WhatsApp number is set up yet. Tap Support to reach us.</i>"), M(inline_keyboard=rows + [[B(text="⬅️ Back", callback_data="more")]]))
 @xr.callback_query(F.data == "sellgo")
 async def sellgo(c: CallbackQuery, state: FSMContext):
     async with Session() as s: n = await s.scalar(select(func.count()).select_from(Submission).where(Submission.user_id == c.from_user.id, Submission.status == "pending"))
-    if n >= 3: return await c.answer("You already have 3 submissions waiting for review.", show_alert=True)
+    if n >= 3 and await rule_on("sell_limit"): return await c.answer("You already have 3 submissions waiting for review.", show_alert=True)
     await state.set_state(SL.title); await c.message.answer("What is the product? Send its name."); await c.answer()
 @xr.message(SL.title, F.text)
 async def sl1(m: Message, state: FSMContext):
-    if banned(m.text): await state.clear(); return await m.answer("Game accounts and login details cannot be sold here.", reply_markup=kb([[("⬅️ Back", "more")]]))
+    if await blocked(m.text): await state.clear(); return await m.answer("Game accounts and login details cannot be sold here.", reply_markup=kb([[("⬅️ Back", "more")]]))
     await state.update_data(title=m.text[:120]); await state.set_state(SL.price); await m.answer("Your asking price in ₦ (or type negotiable).")
 @xr.message(SL.price, F.text)
 async def sl2(m: Message, state: FSMContext): await state.update_data(price=m.text[:40]); await state.set_state(SL.desc); await m.answer("Describe it briefly: condition and what is included.")
 @xr.message(SL.desc, F.text)
 async def sl3(m: Message, state: FSMContext):
-    if banned(m.text): await state.clear(); return await m.answer("Game accounts and login details cannot be sold here.", reply_markup=kb([[("⬅️ Back", "more")]]))
+    if await blocked(m.text): await state.clear(); return await m.answer("Game accounts and login details cannot be sold here.", reply_markup=kb([[("⬅️ Back", "more")]]))
     await state.update_data(desc=m.text[:800]); await state.set_state(SL.video)
-    await m.answer("Now send a <b>full video</b> of the product, showing it clearly from every side. If it is large, send it as a file.")
-@xr.message(SL.video, F.video | F.document)
+    await m.answer("Now send a <b>full video</b> of the product, showing it clearly. If it is large, send it as a file." if await rule_on("sell_video") else "Now send a photo or video of the product.")
+@xr.message(SL.video, F.video | F.document | F.photo)
 async def sl4(m: Message, state: FSMContext):
-    if m.document and not (m.document.mime_type or "").startswith("video/"): return await m.answer("Please send a video of the product.")
-    d = await state.get_data(); vid, kind = (m.video.file_id, "video") if m.video else (m.document.file_id, "document")
+    strict = await rule_on("sell_video")
+    if m.video: vid, kind = m.video.file_id, "video"
+    elif m.photo and not strict: vid, kind = m.photo[-1].file_id, "photo"
+    elif m.document and (not strict or (m.document.mime_type or "").startswith("video/")): vid, kind = m.document.file_id, "document"
+    else: return await m.answer("Please send a video of the product.")
+    d = await state.get_data()
     async with Session() as s, s.begin():
         x = Submission(user_id=m.from_user.id, title=d["title"], price=d["price"], description=d["desc"], video_id=vid, vkind=kind); s.add(x); await s.flush()
         await audit(s, m.from_user.id, "seller.submit", x.id); ids = await staff_ids(s, "sellers.review")
     await state.clear(); await m.answer(f"✅ Submitted (#{x.id}). We will review it and message you here.", reply_markup=kb([[("📋 My submissions", "sellmy"), ("⬅️ Back", "more")]]))
     cap = f"💼 <b>Seller submission #{x.id}</b>\n{esc(x.title)} · {esc(x.price)}\nFrom {esc(m.from_user.full_name)} (<code>{m.from_user.id}</code>)"
-    for i in ids: await safe_send(bot, i, "send_video" if kind == "video" else "send_document", **{kind: vid}, caption=cap, reply_markup=kb([[("Review", f"slv:{x.id}")]]))
+    for i in ids: await safe_send(bot, i, SENDER[kind], **{kind: vid}, caption=cap, reply_markup=kb([[("Review", f"slv:{x.id}")]]))
+@xr.message(SL.video)
+async def sl4_other(m: Message, state: FSMContext):
+    await m.answer("Please send a video of the product." if await rule_on("sell_video") else "Please send a photo or video of the product.")
 @xr.callback_query(F.data == "sellmy")
 async def sellmy(c: CallbackQuery):
     async with Session() as s: xs = (await s.scalars(select(Submission).where(Submission.user_id == c.from_user.id).order_by(Submission.id.desc()).limit(10))).all()
@@ -752,7 +765,7 @@ async def slv(c: CallbackQuery):
     rows = [[("✅ Approve", f"sla:{x.id}"), ("❌ Reject", f"slr:{x.id}")]] if x.status == "pending" else []
     rows.append([("💬 Talk to seller", f"rp:{x.user_id}")])
     await c.message.answer(f"💼 <b>#{x.id}</b> · {x.status}\n{esc(x.title)} · {esc(x.price)}\nSeller: {esc(u.name or '')} (<code>{x.user_id}</code>)\n\n{esc(x.description)}", reply_markup=kb(rows))
-    await safe_send(bot, c.from_user.id, "send_video" if x.vkind == "video" else "send_document", **{x.vkind: x.video_id}); await c.answer()
+    await safe_send(bot, c.from_user.id, SENDER[x.vkind], **{x.vkind: x.video_id}); await c.answer()
 @xr.callback_query(F.data.startswith("sla:"))
 async def sla(c: CallbackQuery):
     if not await need(c, "sellers.review"): return
@@ -938,3 +951,27 @@ async def su_text(m: Message, state: FSMContext):
         else: s.add(Setting(key="sell_rules", value=m.text.strip()))
         await audit(s, m.from_user.id, "sell.rules")
     await state.clear(); await m.answer("Saved.", reply_markup=kb([[("👀 Preview", "asell")]]))
+
+# ================= restrictions: one screen to switch every rule on or off =================
+@xr.callback_query(F.data == "ars")
+async def ars(c: CallbackQuery):
+    if not await need(c, "settings.edit"): return
+    st = await rules_state()
+    await show(c, "🚦 <b>Restrictions</b>\nTap a rule to switch it. 🟢 = active, ⚪ = off.\nWith the Sell rules off, every submission still comes to you for review.", kb([[(("🟢 " if on else "⚪ ") + RULES[k][0], f"art:{k}")] for k, on in st.items()] + [[("⬅️ Back", "ag:settings")]]))
+@xr.callback_query(F.data.startswith("art:"))
+async def art(c: CallbackQuery):
+    if not await need(c, "settings.edit"): return
+    k = c.data[4:]
+    if k not in RULES: return await c.answer("Unknown rule", show_alert=True)
+    new = "0" if (await rules_state())[k] else "1"
+    async with Session() as s, s.begin():
+        r = await s.get(Setting, "rs_" + k)
+        if r: r.value = new
+        else: s.add(Setting(key="rs_" + k, value=new))
+        await audit(s, c.from_user.id, "rule.toggle", k, {"on": new == "1"})
+    bust_rules(); await ars(c)
+
+# ---- last in this file on purpose: a photo or video sent when no form is open ----
+@xr.message(StateFilter(None), F.photo | F.video)
+async def stray_media(m: Message):
+    await m.answer("📸 I got your file, but no form is open. To sell a product, tap below.", reply_markup=kb([[("💼 Sell a product", "sell")]]))

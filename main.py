@@ -5,8 +5,8 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from sqlalchemy import select, delete, func
 from aiogram.types import Update
 from bot import bot, dp, restore_stock, kb
-import arena, extras
-dp.include_router(arena.ar); dp.include_router(extras.xr)
+import arena, extras, shop
+dp.include_router(arena.ar); dp.include_router(shop.sr); dp.include_router(extras.xr)
 from config import settings, public_url
 from db import init_db, engine, Session, Order, TEntry, MPay, Match, Setting, now
 from services import move, safe_send
@@ -49,7 +49,7 @@ async def housekeeping():
                 for o in (await s.scalars(select(Order).where(Order.status == "AWAITING_PAYMENT", Order.created_at < now() - timedelta(hours=24)))).all():
                     if await move(s, o.id, "AWAITING_PAYMENT", "EXPIRED"): await restore_stock(s, o)
                 await s.execute(delete(TEntry).where(TEntry.status == "pending", TEntry.created_at < now() - timedelta(hours=3)))
-            await arena.sweep(); await remind(); await daily_backup(); await extras.affiliate_job(); await extras.retention_job()
+            await arena.sweep(); await remind(); await daily_backup(); await extras.affiliate_job(); await extras.retention_job(); await shop.plan_job()
         except Exception: logging.exception("housekeeping")
         await asyncio.sleep(600)
 
